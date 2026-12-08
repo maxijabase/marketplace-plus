@@ -1,0 +1,110 @@
+# Marketplace Plus
+
+Extensión de Chrome que arregla lo que molesta de **Facebook Marketplace** sin reemplazarlo: todo pasa
+dentro de la página nativa, sobre la búsqueda y los filtros de siempre. No hay ventanas aparte,
+cuentas ni suscripciones.
+
+![Grilla con títulos completos, fotos sin recorte y marca de visto](docs/img/grilla.png)
+
+## Qué hace
+
+### Títulos que faltaban, completos
+Marketplace no muestra el título en muchas tarjetas, y cuando lo muestra lo corta con "…".
+La extensión lee el título de los datos que la página ya descargó y lo muestra **siempre y entero**.
+
+### Fotos sin recorte
+Las miniaturas vienen recortadas desde los servidores de Facebook, así que muchas veces se ve medio auto.
+La extensión pide la foto original de cada publicación visible y la muestra **entera**, con franjas a los
+costados si hace falta.
+
+### Marca de "visto"
+Las publicaciones que ya abriste llevan **✓ Visto** y la foto atenuada, para no volver a entrar a lo mismo.
+
+### Panel en la barra lateral
+
+<img src="docs/img/panel.png" alt="Panel de la extensión en la barra lateral" width="360" align="right">
+
+Debajo del buscador nativo:
+
+- **Alcance: Cerca · Todo el país.** Para buscar algo raro en todo el país sin probar ciudades y radios
+  a mano. "Todo el país" usa la misma búsqueda de Facebook con un radio de 3000 km.
+- **Agrupar por: Provincia.** Ordena los resultados por provincia, con un encabezado y la cantidad de cada una.
+- **Búsqueda estricta: No · Título · Título + descripción.** Marketplace devuelve cualquier cosa ("honda
+  civic" trae Corolla y Accord). En modo estricto solo quedan las publicaciones que tienen **todas** las
+  palabras buscadas en el título, o también en la descripción. Muestra cuántas ocultó.
+- **Repetidas: Agrupar · Mostrar.** Junta las publicaciones que el mismo vendedor repite.
+- Al pie: cuántos pedidos le hizo hoy la extensión a Facebook y cuántos datos salieron de la caché.
+
+<br clear="right">
+
+### Todo el país, agrupado por provincia
+
+![Resultados de todo el país agrupados por provincia](docs/img/provincias.png)
+
+Además corrige un bug de Marketplace: **al hacer scroll, Facebook pide las páginas siguientes siempre
+con 500 km**, sin importar el radio que elegiste. Por eso una búsqueda de 20 km termina mostrando cosas
+de otras provincias. La extensión corrige ese pedido para que use tu radio.
+
+### Publicaciones repetidas
+
+| Agrupadas | Desplegadas |
+|---|---|
+| ![Grupo de repetidas plegado](docs/img/repetidas.png) | ![Grupo de repetidas desplegado](docs/img/repetidas-abiertas.png) |
+
+Cuando un vendedor publica lo mismo varias veces, queda **una sola tarjeta** (la más nueva) con
+**+N iguales**. Tocándola se despliegan las demás, marcadas.
+
+Cómo decide que dos publicaciones son iguales:
+- mismo vendedor y títulos casi iguales (sin contar palabras como "vendo", "permuto", "urgente"), o
+- mismo vendedor, mismo precio y títulos parecidos.
+
+También avisa:
+- **⚠ Aviso copiado:** otro vendedor publicó exactamente el mismo título y precio, algo típico de
+  estafas y revendedores.
+- **↻ Ya viste una igual:** el mismo vendedor tiene otra publicación igual que ya abriste, aunque haya
+  sido en otra búsqueda u otro día.
+
+## Cuidado con los pedidos a Facebook
+
+Las fotos sin recorte y las descripciones se le piden a Facebook, una por publicación. Para no
+abusar:
+
+- **Caché con vencimiento:** las descripciones se guardan 7 días y las fotos hasta que vence su URL
+  firmada. Volver a la misma búsqueda no genera pedidos nuevos.
+- **Límite de ritmo:** como máximo 3 pedidos a la vez y uno cada 400 ms. Si Facebook falla o limita,
+  la extensión espera cada vez más (hasta 2 minutos). Con la pestaña oculta no pide nada.
+- **Descargas mínimas:** la descripción viene en una respuesta de unos 250 KB, casi todo código de la
+  página. La extensión corta la descarga apenas llegan los datos.
+- Solo se pide la descripción de las publicaciones cuyo título no coincide con la búsqueda, y solo en
+  el modo "Título + descripción".
+
+## Instalación
+
+1. Descargá o cloná este repositorio.
+2. Abrí `chrome://extensions` y activá el **Modo de desarrollador**.
+3. Tocá **Cargar descomprimida** y elegí la carpeta del repositorio.
+4. Entrá a Marketplace y buscá algo.
+
+## Privacidad
+
+Todo queda en tu navegador, en el almacenamiento de la extensión: las publicaciones vistas, las
+preferencias y la caché. La extensión no tiene servidor y no manda datos a ningún lado. Los únicos
+pedidos que hace son a Facebook, con tu propia sesión, los mismos que haría la página al abrir cada
+publicación.
+
+## Cómo está hecha
+
+| Archivo | Qué hace |
+|---|---|
+| `inject.js` | Corre dentro de la página. Lee los datos que descarga Marketplace, corrige el radio de los pedidos y modifica la grilla nativa. |
+| `styles.css` | Estilos de títulos, fotos, etiquetas y panel. |
+| `bridge.js` | Puente entre la página y `chrome.storage`. Facebook borra de `localStorage` las claves que no reconoce, así que los datos se guardan del lado de la extensión. |
+| `dev-reload.js`, `dev-ping.js` | Solo para desarrollo: recargan la extensión sola cuando cambian sus archivos. Hay que sacarlos (junto con su entrada en `manifest.json`) antes de publicarla. |
+
+La grilla de Facebook está hecha con React y dibuja solo las tarjetas visibles. Por eso la extensión
+nunca mueve nodos de Facebook: para agrupar usa `order` de CSS y agrega encabezados y etiquetas como
+elementos propios.
+
+> Facebook cambia su código seguido. Si algo deja de funcionar, lo más probable es que haya cambiado
+> el nombre o la forma de alguna consulta interna (`CometMarketplaceSearchContentPaginationQuery`,
+> `MarketplacePDPContainerQuery`, `MarketplacePDPC2CMediaViewerWithImagesQuery`).

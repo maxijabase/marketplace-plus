@@ -185,6 +185,7 @@
           state: (geo && geo.state) || prev.state,
           seller: (o.marketplace_listing_seller && o.marketplace_listing_seller.id) || prev.seller,
           price: Number(o.listing_price && o.listing_price.amount) || prev.price || 0,
+          priceText: (o.listing_price && o.listing_price.formatted_amount) || prev.priceText,
           ct: o.creation_time || prev.ct,
         });
       }
@@ -609,7 +610,7 @@
     );
   }
 
-  function ensureTitle(a, title) {
+  function ensureTitle(a, title, priceText) {
     const full = clean(title);
     if (!full) return;
     const injected = a.querySelector(".fbmp-title-injected");
@@ -626,8 +627,13 @@
     }
     if (leaves.length < 2) return;
     // Sin título: clonar el bloque de la ubicación (última línea) y ponerle el título.
-    const price = leaves[0];
+    // El precio se busca por contenido: la primera línea puede ser una etiqueta sobre la foto
+    // ("Recién publicado") y usarla de referencia insertaba el título en otro lugar.
+    const price = leaves.find(
+      (s) => (priceText && clean(s.textContent) === priceText) || /^(\$|US\$|€|£)|^(gratis|free)$/i.test(clean(s.textContent))
+    );
     const loc = leaves[leaves.length - 1];
+    if (!price || price === loc) return;
     let wrap = loc;
     while (wrap.parentElement && !wrap.parentElement.contains(price)) wrap = wrap.parentElement;
     if (!wrap.parentElement || wrap === a) return;
@@ -940,7 +946,7 @@
       const isSeen = seen.has(id);
       if (a.classList.contains("fbmp-seen") !== isSeen) a.classList.toggle("fbmp-seen", isSeen);
       const info = listings.get(id);
-      if (info) ensureTitle(a, info.title);
+      if (info) ensureTitle(a, info.title, info.priceText);
       setupImage(a, id);
 
       const state = strictState(id, info, tokens);
@@ -1166,14 +1172,28 @@
       if (it.title) el.title = it.title;
       if (it.onClick) {
         el.type = "button";
-        el.addEventListener("click", (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          it.onClick();
-        });
+        el._fbmpClick = it.onClick; // lo ejecuta el interceptor de abajo
       }
       box.appendChild(el);
     }
+  }
+
+  // Facebook escucha los clics desde la raíz de la página en fase de captura y abre la publicación
+  // antes de que el evento llegue a la etiqueta. Se intercepta en window (lo primero que corre) y
+  // no se deja pasar ningún evento de mouse/puntero que empiece sobre una etiqueta.
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "dblclick"]) {
+    window.addEventListener(
+      type,
+      (e) => {
+        const t = e.target;
+        const badge = t && t.closest && t.closest(".fbmp-badge");
+        if (!badge) return;
+        e.stopPropagation();
+        if (type !== "pointerdown" && type !== "mousedown") e.preventDefault();
+        if (type === "click" && badge._fbmpClick) badge._fbmpClick();
+      },
+      true
+    );
   }
 
   function dupBadges(id, L) {
