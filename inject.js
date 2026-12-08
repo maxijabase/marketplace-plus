@@ -1104,18 +1104,32 @@
         if (!el.classList.contains("fbmp-hidden") && !el.classList.contains("fbmp-dup-hidden"))
           counts.set(key, (counts.get(key) || 0) + 1);
       }
+      // Encabezado compacto: una "tarjeta-título" del ancho de una publicación, dentro de la fila.
+      // (Un encabezado de fila entera alargaba la página y Facebook, que solo carga más resultados
+      // cerca del final, dejaba de cargar solo.)
+      // Las celdas de Facebook son flexibles (flex + ancho mínimo/máximo): la tarjeta-título copia
+      // esas reglas de una celda visible para medir lo mismo que una publicación.
+      const ref = [...kids].find((k) => !k.classList.contains("fbmp-group-head") && k.offsetWidth > 0 && k.querySelector("a.fbmp-card"));
+      const rcs = ref ? getComputedStyle(ref) : null;
+      const sizing = rcs ? { flex: rcs.flex, minWidth: rcs.minWidth, maxWidth: rcs.maxWidth, padding: rcs.padding } : null;
       for (const [key, gi] of groupOrder) {
         let h = heads.get(key);
         if (!h) {
           h = document.createElement("div");
           h.className = "fbmp-group-head";
           h.dataset.key = key;
+          h.innerHTML = '<div class="fbmp-group-tile"><span class="fbmp-group-name"></span><span class="fbmp-group-count"></span></div>';
           box.appendChild(h);
         }
         setOrder(h, (gi + 1) * 100000 - 1);
+        if (sizing) for (const p in sizing) if (h.style[p] !== sizing[p]) h.style[p] = sizing[p];
         const n = counts.get(key) || 0;
-        const txt = groupName(key) + " · " + n;
-        if (h.textContent !== txt) h.textContent = txt;
+        const name = groupName(key);
+        const count = n + (n === 1 ? " publicación" : " publicaciones");
+        const nameEl = h.querySelector(".fbmp-group-name");
+        const countEl = h.querySelector(".fbmp-group-count");
+        if (nameEl.textContent !== name) nameEl.textContent = name;
+        if (countEl.textContent !== count) countEl.textContent = count;
         h.hidden = n === 0;
       }
     }
