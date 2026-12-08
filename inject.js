@@ -10,6 +10,8 @@
   const LS_PDP = "fbmp:pdp";
   const LS_NEAR = "fbmp:nearRadius"; // radio que tenías antes de pasar a "Todo el país"
   const LS_GROUP = "fbmp:group";
+  const LS_DUP = "fbmp:dup";
+  const LS_STATS = "fbmp:stats";
   const SEARCH_PAGINATION = "CometMarketplaceSearchContentPaginationQuery";
   const COUNTRY_RADIUS = 3000; // km: alcanza para cubrir Argentina desde cualquier punto central
   const PROVINCES = {
@@ -120,6 +122,7 @@
   let strictMode = 0;
   let pdpConfig = PDP_DEFAULT;
   let groupMode = "none";
+  let dupMode = "group"; // "group" = una tarjeta por grupo de repetidas, "show" = mostrar todas marcadas
   let ssrRadius = null; // radio con el que Facebook armó la primera página
 
   function applyStored() {
@@ -136,6 +139,7 @@
     strictMode = [0, 1, 2].includes(s) ? s : 0;
     pdpConfig = store.get(LS_PDP, null) || PDP_DEFAULT;
     groupMode = store.get(LS_GROUP, "none") === "province" ? "province" : "none";
+    dupMode = store.get(LS_DUP, "group") === "show" ? "show" : "group";
   }
 
   document.addEventListener("fbmp:load", (e) => {
@@ -162,8 +166,6 @@
 
   // ---------- datos de publicaciones ----------
   const listings = new Map(); // id -> { title, photoId }
-  const fullPhoto = new Map(); // id -> uri | null (resuelto)
-  const pending = new Set(); // ids con pedido en curso
 
   function harvest(root) {
     const stack = [root];
@@ -181,6 +183,9 @@
           title: o.marketplace_listing_title,
           photoId: (o.primary_listing_photo && o.primary_listing_photo.id) || prev.photoId,
           state: (geo && geo.state) || prev.state,
+          seller: (o.marketplace_listing_seller && o.marketplace_listing_seller.id) || prev.seller,
+          price: Number(o.listing_price && o.listing_price.amount) || prev.price || 0,
+          ct: o.creation_time || prev.ct,
         });
       }
       for (const k in o) {
@@ -306,119 +311,237 @@
     return p;
   };
 
-  // ---------- fotos sin recorte ----------
-  const queue = [];
-  let active = 0;
+  // ---------- pedidos a Facebook: caché con vencimiento + límite de ritmo ----------
+  // Todo lo que se le pide a Facebook (foto sin recorte, descripción) pasa por acá:
+  // 1) memoria de esta pestaña, 2) caché persistente (chrome.storage vía bridge.js),
+  // 3) recién ahí un pedido, en una cola con máximo de pedidos en paralelo, separación mínima
+  //    entre pedidos, espera creciente si Facebook falla o limita, y pausa con la pestaña oculta.
+  const MIN = 60 * 1000;
+  const DAY = 24 * 60 * MIN;
+  const MIN_GAP_MS = 400; // ~2,5 pedidos por segundo como máximo
+  const MAX_TRIES = 3;
 
-  function requestFull(id) {
-    if (fullPhoto.has(id) || pending.has(id)) return;
-    pending.add(id);
-    queue.push(id);
+  // --- caché persistente (bridge.js la guarda en chrome.storage.local) ---
+  let ridSeq = 0;
+  const cacheWaiters = new Map();
+  document.addEventListener("fbmp:cache-res", (e) => {
+    try {
+      const { rid, data } = JSON.parse(e.detail);
+      const done = cacheWaiters.get(rid);
+      if (done) {
+        cacheWaiters.delete(rid);
+        done(data || {});
+      }
+    } catch {}
+  });
+  function cacheGet(keys) {
+    return new Promise((resolve) => {
+      if (!keys.length) return resolve({});
+      const rid = ++ridSeq;
+      cacheWaiters.set(rid, resolve);
+      document.dispatchEvent(new CustomEvent("fbmp:cache-get", { detail: JSON.stringify({ rid, keys }) }));
+      setTimeout(() => {
+        // si la extensión no responde (p. ej. se está recargando), seguir sin caché
+        if (cacheWaiters.has(rid)) {
+          cacheWaiters.delete(rid);
+          resolve({});
+        }
+      }, 3000);
+    });
+  }
+  const cacheBuf = {};
+  let cacheTimer = 0;
+  function cacheSet(key, value, ttl) {
+    cacheBuf[key] = { v: value, exp: Date.now() + ttl };
+    if (!cacheTimer)
+      cacheTimer = setTimeout(() => {
+        cacheTimer = 0;
+        const out = Object.assign({}, cacheBuf);
+        for (const k in cacheBuf) delete cacheBuf[k];
+        document.dispatchEvent(new CustomEvent("fbmp:cache-set", { detail: JSON.stringify(out) }));
+      }, 800);
+  }
+  const fresh = (entry) => entry && typeof entry.exp === "number" && entry.exp > Date.now();
+
+  // --- estadísticas (se muestran en el panel) ---
+  const stats = { cacheHits: 0 };
+  function todayKey() {
+    const d = new Date();
+    return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
+  }
+  function countRequest() {
+    const s = store.get(LS_STATS, null);
+    const day = todayKey();
+    const n = s && s.day === day ? s.n + 1 : 1;
+    store.set(LS_STATS, { day, n });
+  }
+  function requestsToday() {
+    const s = store.get(LS_STATS, null);
+    return s && s.day === todayKey() ? s.n : 0;
+  }
+
+  // --- tipos de dato que se piden ---
+  class FbError extends Error {} // Facebook respondió con error o limitó: reintentar más tarde
+
+  // La URL de una foto del CDN trae su vencimiento firmado (parámetro oe, segundos en hexadecimal).
+  function photoTtl(uri) {
+    try {
+      const oe = new URL(uri).searchParams.get("oe");
+      const exp = parseInt(oe, 16) * 1000 - 60 * MIN;
+      if (exp > Date.now()) return Math.min(exp - Date.now(), 7 * DAY);
+    } catch {}
+    return DAY;
+  }
+
+  const fullPhoto = new Map(); // id -> uri | null
+  const descriptions = new Map(); // id -> texto | "" (no tiene) | null (no se pudo saber)
+  const KINDS = {
+    photo: {
+      mem: fullPhoto,
+      prefix: "c:p:",
+      fetch: (id) => fetchFull(id),
+      ttl: (v) => (v ? photoTtl(v) : DAY),
+    },
+    desc: {
+      mem: descriptions,
+      prefix: "c:d:",
+      fetch: (id) => fetchDesc(id),
+      ttl: (v) => (v ? 7 * DAY : DAY),
+    },
+  };
+
+  const known = new Set(); // "kind:id" ya pedidos (a la caché o a la red)
+  let lookupBuf = [];
+  let lookupTimer = 0;
+
+  function want(kind, id) {
+    const k = kind + ":" + id;
+    if (KINDS[kind].mem.has(id) || known.has(k)) return;
+    known.add(k);
+    lookupBuf.push([kind, id]);
+    if (!lookupTimer) lookupTimer = setTimeout(lookup, 60);
+  }
+
+  // Revisa la caché de todo lo pedido en esta tanda con una sola consulta.
+  async function lookup() {
+    lookupTimer = 0;
+    const batch = lookupBuf;
+    lookupBuf = [];
+    const data = await cacheGet(batch.map(([kind, id]) => KINDS[kind].prefix + id));
+    let hit = false;
+    for (const [kind, id] of batch) {
+      const entry = data[KINDS[kind].prefix + id];
+      if (fresh(entry)) {
+        KINDS[kind].mem.set(id, entry.v);
+        stats.cacheHits++;
+        hit = true;
+      } else {
+        netQueue.push({ kind, id, tries: 0 });
+      }
+    }
+    if (hit) schedule();
     pump();
   }
 
+  const netQueue = [];
+  let netActive = 0;
+  let lastStart = 0;
+  let backoffUntil = 0;
+  let failStreak = 0;
+  let pumpTimer = 0;
+
+  function pumpLater(ms) {
+    if (!pumpTimer) pumpTimer = setTimeout(() => ((pumpTimer = 0), pump()), ms);
+  }
+
   function pump() {
-    if (!tplBody) {
-      setTimeout(pump, 500);
-      return;
+    if (!netQueue.length) return;
+    if (!tplBody) return pumpLater(500); // todavía no hay un pedido de Facebook para copiar la sesión
+    if (document.hidden) return; // se retoma en visibilitychange
+    const now = Date.now();
+    if (now < backoffUntil) return pumpLater(backoffUntil - now);
+    if (netActive >= MAX_PARALLEL) return;
+    const wait = lastStart + MIN_GAP_MS - now;
+    if (wait > 0) return pumpLater(wait);
+    const job = netQueue.shift();
+    const K = KINDS[job.kind];
+    lastStart = now;
+    netActive++;
+    countRequest();
+    K.fetch(job.id)
+      .then((v) => {
+        failStreak = 0;
+        K.mem.set(job.id, v);
+        if (v === null) cacheSet(K.prefix + job.id, null, 10 * MIN); // falló: reintentar en un rato
+        else cacheSet(K.prefix + job.id, v, K.ttl(v));
+      })
+      .catch((err) => {
+        if (err instanceof FbError || (err && err.name === "TypeError")) {
+          // Facebook falló o limitó: esperar cada vez más antes de seguir (2 s, 4 s, 8 s… hasta 2 min)
+          failStreak++;
+          backoffUntil = Date.now() + Math.min(2 * MIN, 1000 * 2 ** failStreak);
+          if (++job.tries < MAX_TRIES) return netQueue.push(job);
+        }
+        K.mem.set(job.id, null);
+      })
+      .finally(() => {
+        netActive--;
+        schedule();
+        pump();
+      });
+    pump(); // puede arrancar otro si hay lugar
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) pump();
+  });
+
+  function gqlBody(docId, name, vars, mod) {
+    const p = new URLSearchParams(tplBody);
+    p.set("doc_id", docId);
+    p.set("fb_api_req_friendly_name", name);
+    p.set("fb_api_caller_class", "RelayModern");
+    p.set("variables", JSON.stringify(vars));
+    if (mod) for (const k in mod) p.set(k, mod[k]);
+    return p;
+  }
+
+  function pdpTarget(j) {
+    if (!j || !j.data) {
+      if (j && j.errors) throw new FbError(j.errors[0] && j.errors[0].message);
+      return null;
     }
-    while (active < MAX_PARALLEL && queue.length) {
-      const id = queue.shift();
-      active++;
-      fetchFull(id)
-        .then((uri) => fullPhoto.set(id, uri))
-        .catch(() => fullPhoto.set(id, null))
-        .finally(() => {
-          pending.delete(id);
-          active--;
-          schedule();
-          pump();
-        });
-    }
+    const page = j.data.viewer && j.data.viewer.marketplace_product_details_page;
+    return (page && page.target) || null;
   }
 
   async function fetchFull(id) {
-    const p = new URLSearchParams(tplBody);
-    p.set("doc_id", mediaDocId);
-    p.set("fb_api_req_friendly_name", MEDIA_NAME);
-    p.set("fb_api_caller_class", "RelayModern");
-    p.set("variables", JSON.stringify({ targetId: id }));
     const r = await nativeFetch.call(window, "/api/graphql/", {
       method: "POST",
-      body: p,
+      body: gqlBody(mediaDocId, MEDIA_NAME, { targetId: id }),
       credentials: "include",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        "x-fb-friendly-name": MEDIA_NAME,
-      },
+      headers: { "content-type": "application/x-www-form-urlencoded", "x-fb-friendly-name": MEDIA_NAME },
     });
-    if (!r.ok) return null;
+    if (!r.ok) throw new FbError("HTTP " + r.status);
     const txt = (await r.text()).replace(/^for \(;;\);/, "");
-    const j = JSON.parse(txt.split("\n")[0]);
-    const photos =
-      (j &&
-        j.data &&
-        j.data.viewer &&
-        j.data.viewer.marketplace_product_details_page &&
-        j.data.viewer.marketplace_product_details_page.target &&
-        j.data.viewer.marketplace_product_details_page.target.listing_photos) ||
-      [];
+    const t = pdpTarget(JSON.parse(txt.split("\n")[0]));
+    const photos = (t && t.listing_photos) || [];
     if (!photos.length) return null;
     const want = listings.get(id) && listings.get(id).photoId;
     const ph = photos.find((x) => want && x.id === want) || photos[0];
     return (ph && ph.image && ph.image.uri) || null;
   }
 
-  // ---------- descripciones (para búsqueda estricta título + descripción) ----------
-  const descriptions = new Map(); // id -> texto ("" si no tiene o falló)
-  const descPending = new Set();
-  const descQueue = [];
-  let descActive = 0;
-
-  function requestDesc(id) {
-    if (descriptions.has(id) || descPending.has(id)) return;
-    descPending.add(id);
-    descQueue.push(id);
-    pumpDesc();
-  }
-
-  function pumpDesc() {
-    if (!tplBody) {
-      setTimeout(pumpDesc, 500);
-      return;
-    }
-    while (descActive < MAX_PARALLEL && descQueue.length) {
-      const id = descQueue.shift();
-      descActive++;
-      fetchDesc(id)
-        .then((d) => descriptions.set(id, d))
-        .catch(() => descriptions.set(id, null)) // null = no se pudo saber: no se oculta
-        .finally(() => {
-          descPending.delete(id);
-          descActive--;
-          schedule();
-          pumpDesc();
-        });
-    }
-  }
-
   async function fetchDesc(id) {
     const cfg = pdpConfig;
-    const p = new URLSearchParams(tplBody);
-    p.set("doc_id", cfg.doc);
-    p.set("fb_api_req_friendly_name", PDP_NAME);
-    p.set("fb_api_caller_class", "RelayModern");
-    p.set("variables", JSON.stringify(Object.assign({}, cfg.vars, { targetId: id })));
-    if (cfg.mod) for (const k in cfg.mod) p.set(k, cfg.mod[k]);
     const ctl = new AbortController();
     const r = await nativeFetch.call(window, "/api/graphql/", {
       method: "POST",
-      body: p,
+      body: gqlBody(cfg.doc, PDP_NAME, Object.assign({}, cfg.vars, { targetId: id }), cfg.mod),
       credentials: "include",
       signal: ctl.signal,
       headers: { "content-type": "application/x-www-form-urlencoded", "x-fb-friendly-name": PDP_NAME },
     });
-    if (!r.ok || !r.body) return null;
+    if (!r.ok || !r.body) throw new FbError("HTTP " + r.status);
     // Los datos vienen primero y después ~230 KB de código: cortar la descarga apenas llegan los datos.
     const reader = r.body.getReader();
     const dec = new TextDecoder();
@@ -438,13 +561,7 @@
         break;
       }
     }
-    const j = JSON.parse(json.replace(/^for \(;;\);/, ""));
-    const t =
-      j &&
-      j.data &&
-      j.data.viewer &&
-      j.data.viewer.marketplace_product_details_page &&
-      j.data.viewer.marketplace_product_details_page.target;
+    const t = pdpTarget(JSON.parse(json.replace(/^for \(;;\);/, "")));
     if (!t) return null;
     return (t.redacted_description && t.redacted_description.text) || "";
   }
@@ -455,7 +572,7 @@
         if (!e.isIntersecting) continue;
         io.unobserve(e.target);
         const id = cardId(e.target.closest("a"));
-        if (id) requestFull(id);
+        if (id) want("photo", id);
       }
     },
     { rootMargin: "600px 0px" }
@@ -570,6 +687,10 @@
     ["near", "Cerca", "Usar la ubicación y el radio que elegiste en Marketplace"],
     ["country", "Todo el país", "Buscar en todo el país (radio de " + COUNTRY_RADIUS + " km)"],
   ];
+  const DUPS = [
+    ["group", "Agrupar", "Mostrar una sola tarjeta por publicación repetida del mismo vendedor"],
+    ["show", "Mostrar", "Mostrar todas las repeticiones, marcadas"],
+  ];
   const GROUPS = [
     ["none", "Nada", "Grilla normal"],
     ["province", "Provincia", "Agrupar las publicaciones por provincia"],
@@ -626,7 +747,7 @@
     if (count.textContent !== (countText || "")) count.textContent = countText || "";
   }
 
-  function ensurePanel(show, tokens, hidden, checking) {
+  function ensurePanel(show, tokens, hidden, checking, dupHidden) {
     if (!show) {
       if (panelEl) panelEl.remove();
       panelEl = null;
@@ -650,6 +771,17 @@
           schedule();
         })
       );
+      panelEl.appendChild(
+        makeSection("dup", "Repetidas", DUPS, (v) => {
+          dupMode = v;
+          store.set(LS_DUP, v);
+          schedule();
+        })
+      );
+      const st = document.createElement("div");
+      st.className = "fbmp-stats";
+      st.title = "Pedidos que la extensión le hizo hoy a Facebook (fotos sin recorte y descripciones) y cuántos datos salieron de la caché en esta pestaña";
+      panelEl.appendChild(st);
     }
     // si se creó antes que la barra lateral quedó flotando: reubicarlo apenas aparezca el buscador
     if (!panelEl.isConnected || panelEl.classList.contains("fbmp-floating")) placePanel();
@@ -662,6 +794,10 @@
     if (strictMode && hidden) parts.push(hidden + " ocultas");
     if (strictMode === 2 && checking) parts.push("revisando " + checking + "…");
     syncSection(strictSec, strictMode, parts.join(" · "));
+    syncSection(sec("dup"), dupMode, dupHidden ? dupHidden + " agrupadas" : "");
+    const st = panelEl.querySelector(".fbmp-stats");
+    const stTxt = "Pedidos a Facebook hoy: " + requestsToday() + " · desde caché: " + stats.cacheHits;
+    if (st.textContent !== stTxt) st.textContent = stTxt;
   }
 
   function placePanel() {
@@ -723,7 +859,8 @@
           continue;
         }
         setOrder(el, (groupOrder.get(key) + 1) * 100000 + i);
-        if (!el.classList.contains("fbmp-hidden")) counts.set(key, (counts.get(key) || 0) + 1);
+        if (!el.classList.contains("fbmp-hidden") && !el.classList.contains("fbmp-dup-hidden"))
+          counts.set(key, (counts.get(key) || 0) + 1);
       }
       for (const [key, gi] of groupOrder) {
         let h = heads.get(key);
@@ -757,6 +894,10 @@
         lastSearchKey = key;
         groupOrder = new Map();
         clearGrouping();
+        searchIds = new Set();
+        dupOf = new Map();
+        suspicious = new Set();
+        expanded.clear();
       }
     }
     schedule();
@@ -774,8 +915,24 @@
     const grouping = isSearch && groupMode === "province";
     let hidden = 0;
     let checking = 0;
+    let dupHidden = 0;
     const containers = new Set();
-    for (const a of document.querySelectorAll('a[href*="/marketplace/item/"]')) {
+    const anchors = document.querySelectorAll('a[href*="/marketplace/item/"]');
+    if (isSearch) {
+      for (const a of anchors) {
+        const id = cardId(a);
+        const L = id && listings.get(id);
+        if (!L) continue;
+        remember(id, L);
+        if (!searchIds.has(id)) {
+          searchIds.add(id);
+          dupDirty = true;
+        }
+      }
+      if (dupDirty) computeDups();
+      if (histDirty.size) flushHistory();
+    }
+    for (const a of anchors) {
       if (!a.querySelector("img")) continue;
       const id = cardId(a);
       if (!id) continue;
@@ -795,6 +952,13 @@
         const chk = state === "checking";
         if (cell.classList.contains("fbmp-hidden") !== hide) cell.classList.toggle("fbmp-hidden", hide);
         if (cell.classList.contains("fbmp-checking") !== chk) cell.classList.toggle("fbmp-checking", chk);
+        const d = isSearch ? dupOf.get(id) : null;
+        const dupHide = !!(d && dupMode === "group" && d.primary !== id && !expanded.has(d.key));
+        const dupOpen = !!(d && dupMode === "group" && expanded.has(d.key));
+        if (dupHide && !hide) dupHidden++;
+        if (cell.classList.contains("fbmp-dup-hidden") !== dupHide) cell.classList.toggle("fbmp-dup-hidden", dupHide);
+        if (cell.classList.contains("fbmp-dup-open") !== dupOpen) cell.classList.toggle("fbmp-dup-open", dupOpen);
+        ensureBadges(cell, isSearch ? dupBadges(id, info) : []);
         if (grouping) {
           const key = (info && info.state) || "?";
           cellGroup.set(cell, key);
@@ -805,7 +969,7 @@
     }
     if (grouping) applyGrouping(containers);
     else if (ordered.size) clearGrouping();
-    ensurePanel(isSearch, tokens, hidden, checking);
+    ensurePanel(isSearch, tokens, hidden, checking, dupHidden);
   }
 
   // "show" | "hide" | "checking"
@@ -815,13 +979,232 @@
     if (tokens.every((t) => title.includes(t))) return "show";
     if (strictMode === 1) return "hide";
     if (!descriptions.has(id)) {
-      requestDesc(id);
+      want("desc", id);
       return "checking";
     }
     const desc = descriptions.get(id);
     if (desc === null) return "show"; // no se pudo leer: ante la duda, se muestra
     const text = title + " " + norm(desc);
     return tokens.every((t) => text.includes(t)) ? "show" : "hide";
+  }
+
+  // ---------- publicaciones repetidas ----------
+  // Heurísticas (las fotos no sirven: cada vez que alguien vuelve a publicar, la foto tiene id nuevo):
+  //  - mismo vendedor y títulos casi iguales (≥60% de palabras en común), o
+  //  - mismo vendedor, mismo precio y títulos parecidos (≥40%);
+  //  - vendedores distintos con el mismo título (4+ palabras) y el mismo precio: aviso sospechoso.
+  // Además se guarda por 3 días qué publicó cada vendedor, para avisar "ya viste una igual"
+  // aunque la hayas abierto en otra búsqueda u otro día.
+  const STOP = new Set(
+    ("vendo vende venta vendemos permuto permuta permutas o y a al de del la el lo los las un una en con por para sin " +
+      "muy mas hoy ya urgente urge liquido oportunidad excelente impecable buen buenisimo estado unico dueno full " +
+      "precio charlable escucho ofertas oferta")
+      .split(" ")
+  );
+  const tokCache = new Map();
+  function titleTokens(title) {
+    let t = tokCache.get(title);
+    if (!t) {
+      t = new Set(
+        norm(title)
+          .replace(/[^a-z0-9 ]+/g, " ")
+          .split(" ")
+          .filter((w) => w.length >= 2 && !STOP.has(w))
+      );
+      tokCache.set(title, t);
+    }
+    return t;
+  }
+  function jaccard(a, b) {
+    if (!a.size && !b.size) return 1;
+    let inter = 0;
+    for (const x of a) if (b.has(x)) inter++;
+    return inter / (a.size + b.size - inter);
+  }
+  // x, y: { title, price } del mismo vendedor
+  function sameListing(x, y) {
+    const j = jaccard(titleTokens(x.title), titleTokens(y.title));
+    if (j >= 0.6) return true;
+    return x.price > 0 && x.price === y.price && j >= 0.4;
+  }
+
+  let searchIds = new Set(); // publicaciones de la búsqueda actual (aunque Facebook ya no las dibuje)
+  let dupOf = new Map(); // id -> { key, primary, members }
+  let suspicious = new Set();
+  let dupDirty = false;
+  const expanded = new Set(); // grupos de repetidas abiertos por el usuario
+
+  function computeDups() {
+    dupDirty = false;
+    const bySeller = new Map();
+    for (const id of searchIds) {
+      const L = listings.get(id);
+      if (!L || !L.seller) continue;
+      if (!bySeller.has(L.seller)) bySeller.set(L.seller, []);
+      bySeller.get(L.seller).push(id);
+    }
+    const next = new Map();
+    for (const ids of bySeller.values()) {
+      if (ids.length < 2) continue;
+      const parent = new Map(ids.map((i) => [i, i]));
+      const find = (i) => {
+        while (parent.get(i) !== i) i = parent.get(i);
+        return i;
+      };
+      for (let a = 0; a < ids.length; a++)
+        for (let b = a + 1; b < ids.length; b++)
+          if (sameListing(listings.get(ids[a]), listings.get(ids[b]))) parent.set(find(ids[a]), find(ids[b]));
+      const groups = new Map();
+      for (const i of ids) {
+        const r = find(i);
+        if (!groups.has(r)) groups.set(r, []);
+        groups.get(r).push(i);
+      }
+      for (const g of groups.values()) {
+        if (g.length < 2) continue;
+        g.sort((x, y) => (listings.get(y).ct || 0) - (listings.get(x).ct || 0)); // la más nueva primero
+        const c = { key: g.slice().sort().join(","), primary: g[0], members: g };
+        for (const i of g) next.set(i, c);
+      }
+    }
+    // mismo aviso exacto publicado por vendedores distintos
+    const byText = new Map();
+    for (const id of searchIds) {
+      const L = listings.get(id);
+      if (!L || !L.price || !L.seller) continue;
+      const tk = titleTokens(L.title);
+      if (tk.size < 4) continue;
+      const k = [...tk].sort().join(" ") + "|" + L.price;
+      if (!byText.has(k)) byText.set(k, []);
+      byText.get(k).push(id);
+    }
+    const sus = new Set();
+    for (const ids of byText.values())
+      if (new Set(ids.map((i) => listings.get(i).seller)).size > 1) for (const i of ids) sus.add(i);
+    dupOf = next;
+    suspicious = sus;
+  }
+
+  // --- historial por vendedor (caché de 3 días) ---
+  const HIST_TTL = 3 * DAY;
+  const sellerHist = new Map(); // vendedor -> Map(id -> { title, price, ct, at })
+  const histRequested = new Set();
+  let histBuf = [];
+  let histTimer = 0;
+
+  function loadHistory(seller) {
+    if (histRequested.has(seller)) return;
+    histRequested.add(seller);
+    histBuf.push(seller);
+    if (!histTimer)
+      histTimer = setTimeout(async () => {
+        histTimer = 0;
+        const batch = histBuf;
+        histBuf = [];
+        const data = await cacheGet(batch.map((s) => "c:s:" + s));
+        for (const s of batch) {
+          const entry = data["c:s:" + s];
+          if (!fresh(entry) || !Array.isArray(entry.v)) continue;
+          const h = sellerHist.get(s) || new Map();
+          for (const e of entry.v) if (!h.has(e.id)) h.set(e.id, e);
+          sellerHist.set(s, h);
+        }
+        schedule();
+      }, 200);
+  }
+
+  const histDirty = new Set();
+  function remember(id, L) {
+    if (!L.seller) return;
+    loadHistory(L.seller);
+    const h = sellerHist.get(L.seller) || new Map();
+    if (!h.has(id)) {
+      h.set(id, { id, title: L.title, price: L.price, ct: L.ct, at: Date.now() });
+      sellerHist.set(L.seller, h);
+      histDirty.add(L.seller);
+    }
+  }
+  function flushHistory() {
+    const cutoff = Date.now() - HIST_TTL;
+    for (const s of histDirty) {
+      const list = [...sellerHist.get(s).values()].filter((e) => e.at > cutoff).slice(-60);
+      cacheSet("c:s:" + s, list, HIST_TTL);
+    }
+    histDirty.clear();
+  }
+
+  // ¿El mismo vendedor tiene otra publicación igual que ya abriste?
+  function seenTwin(id, L) {
+    if (!L || !L.seller || seen.has(id)) return false;
+    const h = sellerHist.get(L.seller);
+    if (!h) return false;
+    for (const e of h.values()) if (e.id !== id && seen.has(e.id) && sameListing(L, e)) return true;
+    return false;
+  }
+
+  // --- etiquetas sobre la tarjeta ---
+  function ensureBadges(cell, items) {
+    let box = cell.querySelector(":scope > .fbmp-badges");
+    if (!items.length) {
+      if (box) box.remove();
+      return;
+    }
+    if (!cell.classList.contains("fbmp-cell")) cell.classList.add("fbmp-cell");
+    const sig = items.map((i) => i.cls + ":" + i.text).join("|");
+    if (box && box.dataset.sig === sig) return;
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "fbmp-badges";
+      cell.appendChild(box);
+    }
+    box.dataset.sig = sig;
+    box.textContent = "";
+    for (const it of items) {
+      const el = document.createElement(it.onClick ? "button" : "span");
+      el.className = "fbmp-badge " + it.cls;
+      el.textContent = it.text;
+      if (it.title) el.title = it.title;
+      if (it.onClick) {
+        el.type = "button";
+        el.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          it.onClick();
+        });
+      }
+      box.appendChild(el);
+    }
+  }
+
+  function dupBadges(id, L) {
+    const items = [];
+    const d = dupOf.get(id);
+    if (d) {
+      const others = d.members.length - 1;
+      const open = expanded.has(d.key);
+      const toggle = () => {
+        if (expanded.has(d.key)) expanded.delete(d.key);
+        else expanded.add(d.key);
+        schedule();
+      };
+      if (dupMode === "show") {
+        items.push({ cls: "fbmp-badge-dup", text: "Repetida ×" + d.members.length, title: "El mismo vendedor publicó esto " + d.members.length + " veces" });
+      } else if (d.primary === id) {
+        items.push({
+          cls: "fbmp-badge-dup",
+          text: (open ? "Ocultar " : "+") + others + (others === 1 ? " igual" : " iguales"),
+          title: "El mismo vendedor publicó esto " + d.members.length + " veces. Mostrando la más nueva.",
+          onClick: toggle,
+        });
+      } else {
+        items.push({ cls: "fbmp-badge-dup", text: "Igual", title: "Repetición de otra publicación del mismo vendedor" });
+      }
+    }
+    if (suspicious.has(id))
+      items.push({ cls: "fbmp-badge-warn", text: "⚠ Aviso copiado", title: "Otro vendedor publicó exactamente el mismo título y precio" });
+    if (seenTwin(id, L))
+      items.push({ cls: "fbmp-badge-twin", text: "↻ Ya viste una igual", title: "El mismo vendedor tiene otra publicación igual que ya abriste" });
+    return items;
   }
 
   let timer = 0;

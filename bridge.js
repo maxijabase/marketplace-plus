@@ -1,5 +1,12 @@
 // Corre en el mundo aislado de la extensión: guarda en chrome.storage.local lo que pide inject.js
 // (que corre dentro de la página y no tiene acceso a chrome.*). Facebook no puede borrar estos datos.
+//
+// Dos tipos de datos:
+//  - "fbmp:*": preferencias y estado (visto, modos del panel...). Se mandan todas juntas al cargar.
+//  - "c:*": caché con vencimiento ({ v, exp }). Se piden por clave, a medida que hacen falta.
+
+const MAX_CACHE_ENTRIES = 20000;
+const PRUNE_EVERY_MS = 60 * 60 * 1000;
 
 function sendAll() {
   chrome.storage.local.get(null, (data) => {
@@ -16,4 +23,47 @@ document.addEventListener("fbmp:set", (e) => {
   } catch {}
 });
 document.addEventListener("fbmp:request", sendAll);
+
+document.addEventListener("fbmp:cache-get", (e) => {
+  try {
+    const { rid, keys } = JSON.parse(e.detail);
+    const wanted = (keys || []).filter((k) => typeof k === "string" && k.startsWith("c:"));
+    chrome.storage.local.get(wanted, (data) => {
+      document.dispatchEvent(new CustomEvent("fbmp:cache-res", { detail: JSON.stringify({ rid, data: data || {} }) }));
+    });
+  } catch {}
+});
+
+document.addEventListener("fbmp:cache-set", (e) => {
+  try {
+    const entries = JSON.parse(e.detail);
+    const out = {};
+    for (const k in entries) if (k.startsWith("c:")) out[k] = entries[k];
+    chrome.storage.local.set(out);
+  } catch {}
+});
+
+// Limpieza: borrar lo vencido y, si la caché creció demasiado, lo que vence primero.
+function prune() {
+  chrome.storage.local.get(null, (data) => {
+    const now = Date.now();
+    if (data["meta:lastPrune"] && now - data["meta:lastPrune"] < PRUNE_EVERY_MS) return;
+    const live = [];
+    const remove = [];
+    for (const k in data) {
+      if (!k.startsWith("c:")) continue;
+      const e = data[k];
+      if (!e || typeof e.exp !== "number" || e.exp <= now) remove.push(k);
+      else live.push([k, e.exp]);
+    }
+    if (live.length > MAX_CACHE_ENTRIES) {
+      live.sort((a, b) => a[1] - b[1]);
+      for (const [k] of live.slice(0, live.length - MAX_CACHE_ENTRIES)) remove.push(k);
+    }
+    if (remove.length) chrome.storage.local.remove(remove);
+    chrome.storage.local.set({ "meta:lastPrune": now });
+  });
+}
+
 sendAll();
+setTimeout(prune, 5000);
