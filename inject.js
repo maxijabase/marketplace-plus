@@ -183,6 +183,10 @@
           title: o.marketplace_listing_title,
           photoId: (o.primary_listing_photo && o.primary_listing_photo.id) || prev.photoId,
           state: (geo && geo.state) || prev.state,
+          city: (geo && geo.city) || prev.city,
+          photoUri:
+            (o.primary_listing_photo && o.primary_listing_photo.image && o.primary_listing_photo.image.uri) ||
+            prev.photoUri,
           seller: (o.marketplace_listing_seller && o.marketplace_listing_seller.id) || prev.seller,
           price: Number(o.listing_price && o.listing_price.amount) || prev.price || 0,
           priceText: (o.listing_price && o.listing_price.formatted_amount) || prev.priceText,
@@ -892,8 +896,10 @@
     if (location.href === lastHref) return;
     lastHref = location.href;
     const m = location.pathname.match(/^\/marketplace\/item\/(\d+)/);
-    if (m) markSeen(m[1]);
-    else {
+    if (m) {
+      markSeen(m[1]);
+      closeDupDialog(); // se abrió una publicación desde el diálogo
+    } else {
       // búsqueda distinta: empezar el agrupamiento de cero (abrir y cerrar una publicación no cuenta)
       const key = location.pathname + location.search;
       if (key !== lastSearchKey) {
@@ -903,7 +909,7 @@
         searchIds = new Set();
         dupOf = new Map();
         suspicious = new Set();
-        expanded.clear();
+        closeDupDialog();
       }
     }
     schedule();
@@ -959,11 +965,11 @@
         if (cell.classList.contains("fbmp-hidden") !== hide) cell.classList.toggle("fbmp-hidden", hide);
         if (cell.classList.contains("fbmp-checking") !== chk) cell.classList.toggle("fbmp-checking", chk);
         const d = isSearch ? dupOf.get(id) : null;
-        const dupHide = !!(d && dupMode === "group" && d.primary !== id && !expanded.has(d.key));
-        const dupOpen = !!(d && dupMode === "group" && expanded.has(d.key));
+        const dupHide = !!(d && dupMode === "group" && d.primary !== id);
+        const stacked = !!(d && dupMode === "group" && d.primary === id);
         if (dupHide && !hide) dupHidden++;
         if (cell.classList.contains("fbmp-dup-hidden") !== dupHide) cell.classList.toggle("fbmp-dup-hidden", dupHide);
-        if (cell.classList.contains("fbmp-dup-open") !== dupOpen) cell.classList.toggle("fbmp-dup-open", dupOpen);
+        ensureStack(cell, a, stacked);
         ensureBadges(cell, isSearch ? dupBadges(id, info) : []);
         if (grouping) {
           const key = (info && info.state) || "?";
@@ -1038,7 +1044,6 @@
   let dupOf = new Map(); // id -> { key, primary, members }
   let suspicious = new Set();
   let dupDirty = false;
-  const expanded = new Set(); // grupos de repetidas abiertos por el usuario
 
   function computeDups() {
     dupDirty = false;
@@ -1196,28 +1201,131 @@
     );
   }
 
+  // --- pila de tarjetas: dos "tarjetas" de fondo asomando arriba de la principal ---
+  function ensureStack(cell, a, on) {
+    let layers = cell.querySelectorAll(":scope > .fbmp-stack-layer");
+    if (!on) {
+      if (layers.length) layers.forEach((l) => l.remove());
+      if (cell.classList.contains("fbmp-stacked")) cell.classList.remove("fbmp-stacked");
+      return;
+    }
+    const img = a.querySelector("img");
+    if (!img) return;
+    const cr = cell.getBoundingClientRect();
+    const ir = img.getBoundingClientRect();
+    if (!ir.width || !cr.width) return; // celda sin dibujar: se acomoda en la próxima pasada
+    if (layers.length !== 2) {
+      layers.forEach((l) => l.remove());
+      for (const n of [2, 1]) {
+        const el = document.createElement("div");
+        el.className = "fbmp-stack-layer";
+        el.dataset.n = String(n);
+        cell.insertBefore(el, cell.firstChild);
+      }
+      layers = cell.querySelectorAll(":scope > .fbmp-stack-layer");
+    }
+    if (!cell.classList.contains("fbmp-stacked")) cell.classList.add("fbmp-stacked");
+    for (const l of layers) {
+      const n = Number(l.dataset.n);
+      const css = {
+        top: Math.round(ir.top - cr.top - 9 * n) + "px",
+        left: Math.round(ir.left - cr.left + 10 * n) + "px",
+        width: Math.round(ir.width - 20 * n) + "px",
+        height: Math.round(ir.height) + "px",
+      };
+      for (const k in css) if (l.style[k] !== css[k]) l.style[k] = css[k];
+    }
+  }
+
+  // --- diálogo con todas las publicaciones de un grupo ---
+  let dialogEl = null;
+  function onDialogKey(e) {
+    if (e.key === "Escape") closeDupDialog();
+  }
+  function closeDupDialog() {
+    if (!dialogEl) return;
+    dialogEl.remove();
+    dialogEl = null;
+    document.removeEventListener("keydown", onDialogKey, true);
+  }
+  function ago(ct) {
+    if (!ct) return "";
+    const days = Math.floor((Date.now() / 1000 - ct) / 86400);
+    if (days <= 0) return "hoy";
+    if (days === 1) return "ayer";
+    if (days < 14) return "hace " + days + " días";
+    if (days < 60) return "hace " + Math.round(days / 7) + " semanas";
+    if (days < 730) return "hace " + Math.round(days / 30) + " meses";
+    return "hace " + Math.round(days / 365) + " años";
+  }
+  function openDupDialog(c) {
+    closeDupDialog();
+    const ov = document.createElement("div");
+    ov.className = "fbmp-dialog-overlay";
+    ov.innerHTML =
+      '<div class="fbmp-dialog" role="dialog" aria-modal="true" aria-labelledby="fbmp-dlg-title">' +
+      '<div class="fbmp-dialog-head"><h2 id="fbmp-dlg-title"></h2>' +
+      '<button type="button" class="fbmp-dialog-close" aria-label="Cerrar">×</button></div>' +
+      '<p class="fbmp-dialog-sub">Del mismo vendedor, de la más nueva a la más vieja.</p>' +
+      '<ul class="fbmp-dialog-list"></ul></div>';
+    ov.querySelector("h2").textContent = c.members.length + " publicaciones iguales";
+    const list = ov.querySelector("ul");
+    c.members.forEach((id, i) => {
+      const L = listings.get(id) || {};
+      const li = document.createElement("li");
+      const link = document.createElement("a");
+      link.className = "fbmp-dlg-item";
+      link.href = "/marketplace/item/" + id + "/";
+      const thumb = document.createElement("img");
+      thumb.className = "fbmp-dlg-thumb";
+      thumb.alt = "";
+      thumb.loading = "lazy";
+      const src = fullPhoto.get(id) || L.photoUri;
+      if (src) thumb.src = src;
+      const info = document.createElement("div");
+      info.className = "fbmp-dlg-info";
+      const t = document.createElement("div");
+      t.className = "fbmp-dlg-title";
+      t.textContent = clean(L.title || "Sin título");
+      const p = document.createElement("div");
+      p.className = "fbmp-dlg-price";
+      p.textContent = L.priceText || "";
+      const meta = document.createElement("div");
+      meta.className = "fbmp-dlg-meta";
+      const place = [L.city, L.state].filter(Boolean).join(", ");
+      meta.textContent = [place, ago(L.ct)].filter(Boolean).join(" · ");
+      const chips = document.createElement("div");
+      chips.className = "fbmp-dlg-chips";
+      if (i === 0) chips.insertAdjacentHTML("beforeend", '<span class="fbmp-dlg-chip">Más nueva</span>');
+      if (seen.has(id)) chips.insertAdjacentHTML("beforeend", '<span class="fbmp-dlg-chip fbmp-dlg-chip-seen">✓ Visto</span>');
+      info.append(t, p, meta, chips);
+      link.append(thumb, info);
+      li.appendChild(link);
+      list.appendChild(li);
+    });
+    ov.addEventListener("click", (e) => {
+      if (e.target === ov || e.target.closest(".fbmp-dialog-close")) closeDupDialog();
+    });
+    document.addEventListener("keydown", onDialogKey, true);
+    document.body.appendChild(ov);
+    dialogEl = ov;
+    ov.querySelector(".fbmp-dialog-close").focus();
+  }
+
   function dupBadges(id, L) {
     const items = [];
     const d = dupOf.get(id);
     if (d) {
       const others = d.members.length - 1;
-      const open = expanded.has(d.key);
-      const toggle = () => {
-        if (expanded.has(d.key)) expanded.delete(d.key);
-        else expanded.add(d.key);
-        schedule();
-      };
       if (dupMode === "show") {
         items.push({ cls: "fbmp-badge-dup", text: "Repetida ×" + d.members.length, title: "El mismo vendedor publicó esto " + d.members.length + " veces" });
       } else if (d.primary === id) {
         items.push({
           cls: "fbmp-badge-dup",
-          text: (open ? "Ocultar " : "+") + others + (others === 1 ? " igual" : " iguales"),
-          title: "El mismo vendedor publicó esto " + d.members.length + " veces. Mostrando la más nueva.",
-          onClick: toggle,
+          text: "Ver las " + d.members.length,
+          title: "El mismo vendedor publicó esto " + d.members.length + " veces (" + others + (others === 1 ? " repetida" : " repetidas") + "). Mostrando la más nueva.",
+          onClick: () => openDupDialog(d),
         });
-      } else {
-        items.push({ cls: "fbmp-badge-dup", text: "Igual", title: "Repetición de otra publicación del mismo vendedor" });
       }
     }
     if (suspicious.has(id))

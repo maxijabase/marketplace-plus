@@ -47,12 +47,14 @@ de otras provincias. La extensión corrige ese pedido para que use tu radio.
 
 ### Publicaciones repetidas
 
-| Agrupadas | Desplegadas |
+| En la grilla | Al tocar "Ver las N" |
 |---|---|
-| ![Grupo de repetidas plegado](docs/img/repetidas.png) | ![Grupo de repetidas desplegado](docs/img/repetidas-abiertas.png) |
+| ![Publicaciones repetidas apiladas en una sola tarjeta](docs/img/repetidas.png) | ![Diálogo con todas las publicaciones repetidas](docs/img/repetidas-dialogo.png) |
 
-Cuando un vendedor publica lo mismo varias veces, queda **una sola tarjeta** (la más nueva) con
-**+N iguales**. Tocándola se despliegan las demás, marcadas.
+Cuando un vendedor publica lo mismo varias veces, queda **una sola tarjeta** (la más nueva), dibujada
+como una **pila** con las demás asomando atrás. El botón **Ver las N** abre un diálogo con todas: foto,
+título, precio, lugar, hace cuánto se publicó y si ya la viste. Se cierra con Esc, con la × o tocando
+afuera.
 
 Cómo decide que dos publicaciones son iguales:
 - mismo vendedor y títulos casi iguales (sin contar palabras como "vendo", "permuto", "urgente"), o

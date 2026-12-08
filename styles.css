@@ -168,13 +168,156 @@ button.fbmp-badge:hover {
   background: #5b4bb7;
 }
 
-/* Repetidas agrupadas: las ocultas y, al desplegar, las que se muestran marcadas */
+/* Repetidas agrupadas: las demás se ocultan y la principal se ve como una pila de tarjetas */
 .fbmp-dup-hidden {
   display: none !important;
 }
-.fbmp-dup-open img.fbmp-img {
-  outline: 3px solid var(--primary-button-background, #0866ff);
-  outline-offset: -3px;
+.fbmp-stacked {
+  isolation: isolate;
+}
+.fbmp-stacked a.fbmp-card {
+  z-index: 1;
+}
+.fbmp-stack-layer {
+  position: absolute;
+  z-index: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--divider, #ced0d4);
+  border-radius: 8px;
+  pointer-events: none;
+}
+.fbmp-stack-layer[data-n="1"] {
+  background: #c9ccd1;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+.fbmp-stack-layer[data-n="2"] {
+  background: #dfe1e5;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.__fb-dark-mode .fbmp-stack-layer[data-n="1"] {
+  background: #4e4f50;
+}
+.__fb-dark-mode .fbmp-stack-layer[data-n="2"] {
+  background: #3a3b3c;
+}
+
+/* Diálogo con todas las repetidas */
+.fbmp-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.5);
+}
+.fbmp-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 100%);
+  max-height: min(80vh, 720px);
+  border-radius: 12px;
+  background: var(--card-background, #fff);
+  color: var(--primary-text, #050505);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.fbmp-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 16px 0;
+}
+.fbmp-dialog-head h2 {
+  flex: 1;
+  margin: 0;
+  font-family: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+.fbmp-dialog-close {
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--secondary-button-background, #e4e6eb);
+  color: var(--primary-text, #050505);
+  font-family: inherit;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fbmp-dialog-close:hover {
+  filter: brightness(0.95);
+}
+.fbmp-dialog-sub {
+  margin: 4px 16px 8px;
+  color: var(--secondary-text, #65676b);
+  font-size: 13px;
+}
+.fbmp-dialog-list {
+  margin: 0;
+  padding: 0 8px 8px;
+  list-style: none;
+  overflow-y: auto;
+}
+.fbmp-dlg-item {
+  display: flex;
+  gap: 12px;
+  padding: 8px;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+.fbmp-dlg-item:hover,
+.fbmp-dlg-item:focus-visible {
+  background: var(--hover-overlay, rgba(0, 0, 0, 0.05));
+  outline: none;
+}
+.fbmp-dlg-thumb {
+  flex: none;
+  width: 88px;
+  height: 88px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: var(--comment-background, #f0f2f5);
+}
+.fbmp-dlg-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fbmp-dlg-title {
+  font-size: 15px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.fbmp-dlg-price {
+  font-weight: 700;
+  font-size: 15px;
+}
+.fbmp-dlg-meta {
+  color: var(--secondary-text, #65676b);
+  font-size: 13px;
+}
+.fbmp-dlg-chips {
+  display: flex;
+  gap: 4px;
+  margin-top: 2px;
+}
+.fbmp-dlg-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--primary-button-background, #0866ff);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+.fbmp-dlg-chip-seen {
+  background: rgba(0, 0, 0, 0.72);
 }
 
 /* Contador de pedidos al pie del panel */
