@@ -193,6 +193,11 @@
           seller: (o.marketplace_listing_seller && o.marketplace_listing_seller.id) || prev.seller,
           price: Number(o.listing_price && o.listing_price.amount) || prev.price || 0,
           priceText: (o.listing_price && o.listing_price.formatted_amount) || prev.priceText,
+          strike: Number(o.strikethrough_price && o.strikethrough_price.amount) || 0,
+          strikeText: (o.strikethrough_price && o.strikethrough_price.formatted_amount) || "",
+          subs: Array.isArray(o.custom_sub_titles_with_rendering_flags)
+            ? o.custom_sub_titles_with_rendering_flags.map((x) => x && (x.subtitle || x.text)).filter((x) => typeof x === "string" && x)
+            : prev.subs || [],
           ct: o.creation_time || prev.ct,
         });
       }
@@ -701,9 +706,83 @@
     return t.length ? t : null;
   }
 
+  // ---------- texto de la tarjeta ----------
+  // El bloque de Facebook (precio, título a veces ausente, ubicación) se oculta y se reemplaza por uno
+  // propio con la misma estructura en todas las tarjetas: precio (+ rebaja), título y ubicación · fecha.
+  const PRICE_RE = /^(\$|US\$|€|£)|^(gratis|free)$/i;
+  const nativeBlock = new WeakMap(); // tarjeta -> bloque de texto de Facebook
+
+  function findNativeBlock(a, priceText) {
+    const img = a.querySelector("img");
+    if (!img) return null;
+    const leaves = leafSpans(a);
+    const price = leaves.find((s) => (priceText && clean(s.textContent) === priceText) || PRICE_RE.test(clean(s.textContent)));
+    if (!price) return null;
+    let e = price;
+    while (e.parentElement && e.parentElement !== a && !e.parentElement.contains(img)) e = e.parentElement;
+    if (!e.parentElement || e === a || e.contains(img)) return null;
+    return e;
+  }
+
+  const PIN_SVG =
+    '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M8 0a5.5 5.5 0 0 0-5.5 5.5C2.5 9.6 8 16 8 16s5.5-6.4 5.5-10.5A5.5 5.5 0 0 0 8 0Zm0 7.8a2.3 2.3 0 1 1 0-4.6 2.3 2.3 0 0 1 0 4.6Z"/></svg>';
+
+  function ensureInfo(a, L) {
+    if (!L.title && !L.priceText) return false;
+    let block = nativeBlock.get(a);
+    if (!block || !block.isConnected || !a.contains(block)) {
+      block = findNativeBlock(a, L.priceText);
+      if (!block) return false;
+      nativeBlock.set(a, block);
+    }
+    if (!block.classList.contains("fbmp-native-text")) block.classList.add("fbmp-native-text");
+    let box = block.parentElement.querySelector(":scope > .fbmp-info");
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "fbmp-info";
+    }
+    if (box.previousElementSibling !== block) block.after(box);
+
+    const free = L.price === 0 || /^(gratis|free)$/i.test(L.priceText || "");
+    // la rebaja solo si tiene sentido (a veces el "precio anterior" está en otra moneda)
+    const off = L.strike > L.price && L.price > 0 && L.strike <= L.price * 3 ? Math.round((1 - L.price / L.strike) * 100) : 0;
+    const province = PROVINCES[L.state] || L.state || "";
+    // "Córdoba, Córdoba" -> "Córdoba"
+    const place = (L.city && norm(L.city) === norm(province) ? [L.city] : [L.city, province]).filter(Boolean).join(", ");
+    const when = ago(L.ct);
+    const sig = [L.priceText, off, L.strikeText, L.title, place, when, (L.subs || []).join("|")].join("¦");
+    if (box.dataset.sig === sig) return true;
+    box.dataset.sig = sig;
+    box.textContent = "";
+
+    const price = h("div", "fbmp-info-price");
+    price.appendChild(h("span", free ? "fbmp-info-free" : null, free ? "Gratis" : L.priceText || ""));
+    if (off >= 1) {
+      price.appendChild(h("s", "fbmp-info-strike", L.strikeText));
+      price.appendChild(h("span", "fbmp-info-off", "−" + off + "%"));
+    }
+    box.appendChild(price);
+    if (L.title) box.appendChild(h("div", "fbmp-info-title", clean(L.title)));
+    if (L.subs && L.subs.length) box.appendChild(h("div", "fbmp-info-subs", L.subs.join(" · ")));
+    if (place || when) {
+      const meta = h("div", "fbmp-info-meta");
+      if (place) {
+        const p = h("span", "fbmp-info-place");
+        p.innerHTML = PIN_SVG;
+        p.appendChild(h("span", "fbmp-info-place-text", place));
+        p.title = place;
+        meta.appendChild(p);
+      }
+      if (place && when) meta.appendChild(h("span", "fbmp-info-dot", "·"));
+      if (when) meta.appendChild(h("span", "fbmp-info-when", when));
+      box.appendChild(meta);
+    }
+    return true;
+  }
+
   function leafSpans(a) {
     return [...a.querySelectorAll("span")].filter(
-      (s) => !s.firstElementChild && s.textContent.trim() && !s.closest(".fbmp-title-wrap")
+      (s) => !s.firstElementChild && s.textContent.trim() && !s.closest(".fbmp-title-wrap, .fbmp-info")
     );
   }
 
@@ -1058,7 +1137,7 @@
       const isSeen = seen.has(id);
       if (a.classList.contains("fbmp-seen") !== isSeen) a.classList.toggle("fbmp-seen", isSeen);
       const info = listings.get(id);
-      if (info) ensureTitle(a, info.title, info.priceText);
+      if (info && !ensureInfo(a, info)) ensureTitle(a, info.title, info.priceText);
       setupImage(a, id);
 
       const state = strictState(id, info, tokens);
