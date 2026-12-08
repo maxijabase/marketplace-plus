@@ -745,7 +745,7 @@ a.fbmp-card:hover {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 10px 2px 6px;
+  padding: 14px 2px 6px; /* deja lugar para la pila de repetidas sin desalinear la fila */
   color: var(--primary-text, #050505);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -830,4 +830,45 @@ a.fbmp-card:hover .fbmp-info-title {
 }
 .__fb-dark-mode .fbmp-info-off {
   background: rgba(52, 199, 89, 0.18);
+}
+
+/* Pila de repetidas: las tarjetas de fondo asoman debajo de la foto */
+.fbmp-stacked a.fbmp-card img.fbmp-img {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+/* Vista rápida: fecha de consulta */
+.fbmp-qv-fresh {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  color: var(--secondary-text, #65676b);
+  font-size: 13px;
+}
+.fbmp-qv-fresh-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.fbmp-qv-refresh,
+.fbmp-stats-clear {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--blue-link, #0064d1);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fbmp-qv-refresh:hover,
+.fbmp-stats-clear:hover {
+  text-decoration: underline;
+}
+.fbmp-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
 }

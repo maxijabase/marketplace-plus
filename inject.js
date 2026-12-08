@@ -365,7 +365,7 @@
   const cacheBuf = {};
   let cacheTimer = 0;
   function cacheSet(key, value, ttl) {
-    cacheBuf[key] = { v: value, exp: Date.now() + ttl };
+    cacheBuf[key] = { v: value, exp: Date.now() + ttl, at: Date.now() }; // at: cuándo se consultó
     if (!cacheTimer)
       cacheTimer = setTimeout(() => {
         cacheTimer = 0;
@@ -378,6 +378,8 @@
 
   // --- estadísticas (se muestran en el panel) ---
   const stats = { cacheHits: 0 };
+  const fetchedAt = new Map(); // "kind:id" -> cuándo se le pidió el dato a Facebook
+  const bypass = new Set(); // "kind:id" que hay que volver a pedir sin mirar la caché
   function todayKey() {
     const d = new Date();
     return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
@@ -444,8 +446,42 @@
   function storeAux(kind, id, v) {
     const K = KINDS[kind];
     if (v === null || v === undefined || (K.mem.has(id) && K.mem.get(id) !== null)) return;
+    fetchedAt.set(kind + ":" + id, Date.now());
     setMem(kind, id, v);
     cacheSet(K.prefix + id, v, K.ttl(v));
+  }
+
+  // Olvidar lo guardado de una publicación y volver a pedírselo a Facebook.
+  function refreshListing(id) {
+    for (const kind in KINDS) {
+      const k = kind + ":" + id;
+      KINDS[kind].mem.delete(id);
+      known.delete(k);
+      fetchedAt.delete(k);
+      bypass.add(k);
+    }
+    document.dispatchEvent(
+      new CustomEvent("fbmp:cache-del", { detail: JSON.stringify(Object.values(KINDS).map((K) => K.prefix + id)) })
+    );
+  }
+
+  // Vaciar toda la caché (memoria de la pestaña y almacenamiento de la extensión).
+  function clearCache() {
+    for (const kind in KINDS) KINDS[kind].mem.clear();
+    known.clear();
+    fetchedAt.clear();
+    stats.cacheHits = 0;
+    document.dispatchEvent(new CustomEvent("fbmp:cache-clear"));
+  }
+
+  // "hace 5 minutos" para la fecha de consulta (más fino que ago(), que es para publicaciones)
+  function agoShort(ms) {
+    const s = Math.max(0, (Date.now() - ms) / 1000);
+    if (s < 60) return "recién";
+    if (s < 3600) return "hace " + Math.round(s / 60) + " min";
+    if (s < 86400) return "hace " + Math.round(s / 3600) + " h";
+    const d = Math.round(s / 86400);
+    return "hace " + d + (d === 1 ? " día" : " días");
   }
 
   function want(kind, id, urgent) {
@@ -483,7 +519,11 @@
     let hit = false;
     for (const [kind, id] of batch) {
       const entry = data[KINDS[kind].prefix + id];
-      if (fresh(entry)) {
+      const bk = kind + ":" + id;
+      if (fresh(entry) && !bypass.has(bk)) {
+        // datos guardados antes de registrar "at": el detalle se deduce de su vencimiento (1 día)
+        const at = entry.at || (kind === "details" ? entry.exp - DAY : 0);
+        if (at) fetchedAt.set(bk, at);
         setMem(kind, id, entry.v);
         stats.cacheHits++;
         hit = true;
@@ -526,6 +566,8 @@
     K.fetch(job.id)
       .then((v) => {
         failStreak = 0;
+        fetchedAt.set(job.kind + ":" + job.id, Date.now());
+        bypass.delete(job.kind + ":" + job.id);
         setMem(job.kind, job.id, v);
         if (v === null) cacheSet(K.prefix + job.id, null, 10 * MIN); // falló: reintentar en un rato
         else cacheSet(K.prefix + job.id, v, K.ttl(v));
@@ -973,6 +1015,12 @@
       );
       const st = document.createElement("div");
       st.className = "fbmp-stats";
+      st.innerHTML = '<span class="fbmp-stats-text"></span><button type="button" class="fbmp-stats-clear">Vaciar caché</button>';
+      st.querySelector(".fbmp-stats-clear").addEventListener("click", (e) => {
+        clearCache();
+        e.currentTarget.textContent = "✓ Caché vaciada";
+        setTimeout(() => location.reload(), 600); // volver a armar la página sin nada guardado
+      });
       st.title = "Pedidos que la extensión le hizo hoy a Facebook (fotos sin recorte y descripciones) y cuántos datos salieron de la caché en esta pestaña";
       panelEl.appendChild(st);
     }
@@ -989,7 +1037,7 @@
     syncSection(strictSec, strictMode, parts.join(" · "));
     syncSection(sec("dup"), dupMode, dupHidden ? dupHidden + " agrupadas" : "");
     syncSection(sec("open"), openMode);
-    const st = panelEl.querySelector(".fbmp-stats");
+    const st = panelEl.querySelector(".fbmp-stats-text");
     const stTxt = "Pedidos a Facebook hoy: " + requestsToday() + " · desde caché: " + stats.cacheHits;
     if (st.textContent !== stTxt) st.textContent = stTxt;
   }
@@ -1386,7 +1434,7 @@
     );
   }
 
-  // --- pila de tarjetas: dos "tarjetas" de fondo asomando arriba de la principal ---
+  // --- pila de tarjetas: dos "tarjetas" de fondo asomando debajo de la foto principal ---
   function ensureStack(cell, a, on) {
     let layers = cell.querySelectorAll(":scope > .fbmp-stack-layer");
     if (!on) {
@@ -1413,7 +1461,8 @@
     for (const l of layers) {
       const n = Number(l.dataset.n);
       const css = {
-        top: Math.round(ir.top - cr.top - 9 * n) + "px",
+        // asoman por debajo de la foto (dentro de la tarjeta): no tapan la fila de arriba
+        top: Math.round(ir.top - cr.top + 5 * n) + "px",
         left: Math.round(ir.left - cr.left + 10 * n) + "px",
         width: Math.round(ir.width - 20 * n) + "px",
         height: Math.round(ir.height) + "px",
@@ -1550,6 +1599,9 @@
       .filter((id, i, arr) => id && arr.indexOf(id) === i);
   }
 
+  const CLOCK_SVG =
+    '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm0 14.4A6.4 6.4 0 1 1 8 1.6a6.4 6.4 0 0 1 0 12.8Zm.8-10.4H7.2v4.73l3.7 2.22.8-1.31-2.9-1.73V4Z"/></svg>';
+
   function buildQuickView() {
     const ov = h("div", "fbmp-qv-overlay");
     ov.innerHTML =
@@ -1582,6 +1634,10 @@
       const th = t.closest(".fbmp-qv-thumb");
       if (th) return showPhoto(Number(th.dataset.i));
       if (t.closest(".fbmp-qv-main")) return openLightbox(q.index);
+      if (t.closest(".fbmp-qv-refresh")) {
+        refreshListing(q.id);
+        return renderQuickView(q.id);
+      }
       if (t.closest(".fbmp-qv-copy")) {
         const btn = t.closest(".fbmp-qv-copy");
         navigator.clipboard.writeText(location.origin + itemUrl(q.id)).then(() => {
@@ -1755,6 +1811,22 @@
     copy.type = "button";
     actions.append(msg, tab, copy);
     body.appendChild(actions);
+
+    // cuándo se consultaron estos datos, y cómo volver a pedirlos
+    const fr = h("div", "fbmp-qv-fresh");
+    const ages = ["details", "gallery"].map((k) => fetchedAt.get(k + ":" + id)).filter(Boolean);
+    const clock = h("span", "fbmp-qv-fresh-text");
+    clock.innerHTML = CLOCK_SVG;
+    clock.appendChild(document.createTextNode(D ? (ages.length ? "Datos consultados " + agoShort(Math.min(...ages)) : "Datos guardados") : "Consultando a Facebook…"));
+    clock.title = "Las descripciones se guardan 7 días, los detalles 1 día y las fotos hasta que vence su enlace";
+    fr.appendChild(clock);
+    if (D) {
+      const rb = h("button", "fbmp-qv-refresh", "Actualizar");
+      rb.type = "button";
+      rb.title = "Volver a pedirle esta publicación a Facebook, sin usar lo guardado";
+      fr.appendChild(rb);
+    }
+    body.appendChild(fr);
 
     const desc = h("section", "fbmp-qv-section");
     desc.appendChild(h("h3", null, "Descripción"));

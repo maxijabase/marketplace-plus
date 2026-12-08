@@ -100,6 +100,9 @@ por publicación. Para no abusar:
 - **Un pedido sirve para varias cosas:** la galería trae también la foto principal, y el detalle trae
   la descripción, así que no se piden por separado.
 - **Lo que pedís vos va primero:** al abrir una publicación, sus datos pasan adelante en la cola.
+- **Siempre se puede forzar:** la vista rápida muestra cuándo se consultaron los datos ("🕒 Datos
+  consultados hace 3 h") con un botón **Actualizar** que los vuelve a pedir sin usar la caché. Al pie
+  del panel, **Vaciar caché** borra todo lo guardado y recarga la búsqueda.
 - **Límite de ritmo:** como máximo 3 pedidos a la vez y uno cada 400 ms. Si Facebook falla o limita,
   la extensión espera cada vez más (hasta 2 minutos). Con la pestaña oculta no pide nada.
 - **Descargas mínimas:** la descripción viene en una respuesta de unos 250 KB, casi todo código de la

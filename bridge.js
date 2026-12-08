@@ -43,6 +43,20 @@ document.addEventListener("fbmp:cache-set", (e) => {
   } catch {}
 });
 
+document.addEventListener("fbmp:cache-del", (e) => {
+  try {
+    const keys = JSON.parse(e.detail).filter((k) => typeof k === "string" && k.startsWith("c:"));
+    if (keys.length) chrome.storage.local.remove(keys);
+  } catch {}
+});
+
+document.addEventListener("fbmp:cache-clear", () => {
+  chrome.storage.local.get(null, (data) => {
+    const keys = Object.keys(data || {}).filter((k) => k.startsWith("c:"));
+    if (keys.length) chrome.storage.local.remove(keys);
+  });
+});
+
 // Limpieza: borrar lo vencido y, si la caché creció demasiado, lo que vence primero.
 function prune() {
   chrome.storage.local.get(null, (data) => {
