@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Marketplace Plus",
+  "version": "0.1.0",
+  "description": "Mejoras de UI para Facebook Marketplace: títulos completos, búsqueda estricta, marca de visto y fotos sin recorte.",
+  "permissions": ["storage"],
+  "background": {
+    "service_worker": "dev-reload.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.facebook.com/*", "https://web.facebook.com/*"],
+      "js": ["inject.js"],
+      "css": ["styles.css"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.facebook.com/*", "https://web.facebook.com/*"],
+      "js": ["bridge.js", "dev-ping.js"],
+      "run_at": "document_start"
+    }
+  ]
+}
