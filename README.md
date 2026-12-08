@@ -20,6 +20,28 @@ costados si hace falta.
 ### Marca de "visto"
 Las publicaciones que ya abriste llevan **✓ Visto** y la foto atenuada, para no volver a entrar a lo mismo.
 
+### Vista rápida, sin salir de la búsqueda
+
+![Publicación abierta en la vista rápida](docs/img/vista-rapida.png)
+
+Al tocar una publicación, se abre en un **diálogo grande encima de la búsqueda**, en vez de cargar otra
+página. Al cerrarlo la búsqueda sigue exactamente donde estaba, con el mismo scroll y los mismos
+resultados.
+
+- **Galería** con todas las fotos sin recorte, flechas y miniaturas. Al tocar la foto se abre a
+  **pantalla completa**: la rueda hace zoom hacia el cursor, arrastrando se mueve la foto, doble clic
+  acerca y las flechas (botones o teclado) cambian de foto.
+- **Descripción completa**, sin "Ver más", con los detalles (estado, etc.) y el vendedor.
+- **Sin mapa.** Basta con la ciudad y hace cuánto se publicó.
+- **‹ Anterior / Siguiente ›** (o ↑ / ↓) para recorrer los resultados sin cerrar el diálogo. La
+  siguiente publicación se carga de antemano, así abre al instante.
+- Si el vendedor la publicó varias veces, se listan las otras para abrirlas ahí mismo.
+- **Enviar mensaje** abre la publicación en Facebook para escribirle al vendedor. También están
+  **Abrir en pestaña nueva** y **Copiar enlace**.
+- Se cierra con Esc, con la ×, tocando afuera o con **Atrás** del navegador.
+- **Ctrl/Cmd + clic** o clic del medio siguen abriendo la página de Facebook. Y desde el panel se puede
+  volver al comportamiento de siempre ("Al abrir una publicación: Página").
+
 ### Panel en la barra lateral
 
 <img src="docs/img/panel.png" alt="Panel de la extensión en la barra lateral" width="360" align="right">
@@ -33,6 +55,7 @@ Debajo del buscador nativo:
   civic" trae Corolla y Accord). En modo estricto solo quedan las publicaciones que tienen **todas** las
   palabras buscadas en el título, o también en la descripción. Muestra cuántas ocultó.
 - **Repetidas: Agrupar · Mostrar.** Junta las publicaciones que el mismo vendedor repite.
+- **Al abrir una publicación: Vista rápida · Página.**
 - Al pie: cuántos pedidos le hizo hoy la extensión a Facebook y cuántos datos salieron de la caché.
 
 <br clear="right">
@@ -68,11 +91,15 @@ También avisa:
 
 ## Cuidado con los pedidos a Facebook
 
-Las fotos sin recorte y las descripciones se le piden a Facebook, una por publicación. Para no
-abusar:
+Las fotos sin recorte, las descripciones y el detalle de la vista rápida se le piden a Facebook, uno
+por publicación. Para no abusar:
 
-- **Caché con vencimiento:** las descripciones se guardan 7 días y las fotos hasta que vence su URL
-  firmada. Volver a la misma búsqueda no genera pedidos nuevos.
+- **Caché con vencimiento:** las descripciones se guardan 7 días, el detalle de la publicación 1 día,
+  y las fotos hasta que vence su URL firmada. Volver a la misma búsqueda o a una publicación ya
+  abierta no genera pedidos nuevos.
+- **Un pedido sirve para varias cosas:** la galería trae también la foto principal, y el detalle trae
+  la descripción, así que no se piden por separado.
+- **Lo que pedís vos va primero:** al abrir una publicación, sus datos pasan adelante en la cola.
 - **Límite de ritmo:** como máximo 3 pedidos a la vez y uno cada 400 ms. Si Facebook falla o limita,
   la extensión espera cada vez más (hasta 2 minutos). Con la pestaña oculta no pide nada.
 - **Descargas mínimas:** la descripción viene en una respuesta de unos 250 KB, casi todo código de la
