@@ -50,7 +50,6 @@ Debajo del buscador nativo:
 
 - **Alcance: Cerca · Todo el país.** Para buscar algo raro en todo el país sin probar ciudades y radios
   a mano. "Todo el país" usa la misma búsqueda de Facebook con un radio de 3000 km.
-- **Agrupar por: Provincia.** Ordena los resultados por provincia, con un encabezado y la cantidad de cada una.
 - **Búsqueda estricta: No · Título · Título + descripción.** Marketplace devuelve cualquier cosa ("honda
   civic" trae Corolla y Accord). En modo estricto solo quedan las publicaciones que tienen **todas** las
   palabras buscadas en el título, o también en la descripción. Muestra cuántas ocultó.
@@ -60,9 +59,17 @@ Debajo del buscador nativo:
 
 <br clear="right">
 
-### Todo el país, agrupado por provincia
+### Todo el país, filtrado por provincia
 
-![Resultados de todo el país agrupados por provincia](docs/img/provincias.png)
+![Chips de provincias arriba de los resultados, con Buenos Aires elegida](docs/img/provincias.png)
+
+Arriba de los resultados aparece una fila de **chips con cada provincia y cuántas publicaciones tiene**,
+de mayor a menor. Tocando una se ven solo las de esa provincia; "Todas" vuelve a mostrar todo. Las
+cantidades se actualizan a medida que llegan resultados y respetan la búsqueda estricta y las
+repetidas. La fila queda fija arriba al hacer scroll.
+
+Filtrar (en vez de reordenar la grilla en grupos) mantiene la página corta, así Facebook sigue
+cargando resultados solo: Marketplace solo pide más cuando el final de la página está cerca.
 
 Además corrige un bug de Marketplace: **al hacer scroll, Facebook pide las páginas siguientes siempre
 con 500 km**, sin importar el radio que elegiste. Por eso una búsqueda de 20 km termina mostrando cosas

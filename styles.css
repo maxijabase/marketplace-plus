@@ -118,40 +118,59 @@ a.fbmp-seen img {
   display: none;
 }
 
-/* Encabezado de grupo (Agrupar por provincia): tarjeta-título del ancho de una publicación,
-   dentro de la fila, para no alargar la página */
-.fbmp-group-head {
-  box-sizing: border-box;
-  align-self: stretch;
+/* Filtro por provincia: fila de chips arriba de la grilla */
+.fbmp-chips {
+  position: sticky;
+  top: 56px;
+  z-index: 5;
   display: flex;
-}
-.fbmp-group-tile {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  gap: 4px;
-  box-sizing: border-box;
-  min-height: 160px;
-  padding: 16px;
-  border-radius: 8px;
-  background: linear-gradient(160deg, var(--secondary-button-background, #e4e6eb), var(--comment-background, #f0f2f5));
-  border-left: 4px solid var(--primary-button-background, #0866ff);
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 4px;
+  background: var(--web-wash, #f0f2f5);
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-.fbmp-group-name {
-  color: var(--primary-text, #050505);
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.15;
-  overflow-wrap: anywhere;
-}
-.fbmp-group-count {
-  color: var(--secondary-text, #65676b);
-  font-size: 14px;
-}
-.fbmp-group-head[hidden] {
+.fbmp-chips[hidden] {
   display: none;
+}
+.fbmp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid var(--divider, #ced0d4);
+  border-radius: 999px;
+  background: var(--card-background, #fff);
+  color: var(--primary-text, #050505);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fbmp-chip:hover {
+  background: var(--hover-overlay, rgba(0, 0, 0, 0.05));
+}
+.fbmp-chip-n {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--secondary-button-background, #e4e6eb);
+  color: var(--secondary-text, #65676b);
+  font-size: 12px;
+  text-align: center;
+}
+.fbmp-chip.fbmp-on {
+  border-color: var(--primary-button-background, #0866ff);
+  background: var(--primary-button-background, #0866ff);
+  color: #fff;
+}
+.fbmp-chip.fbmp-on .fbmp-chip-n {
+  background: rgba(255, 255, 255, 0.25);
+  color: #fff;
+}
+.fbmp-prov-hidden {
+  display: none !important;
 }
 
 /* Etiquetas sobre la tarjeta (repetidas, avisos) */

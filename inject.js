@@ -9,7 +9,6 @@
   const LS_STRICT = "fbmp:strict";
   const LS_PDP = "fbmp:pdp";
   const LS_NEAR = "fbmp:nearRadius"; // radio que tenías antes de pasar a "Todo el país"
-  const LS_GROUP = "fbmp:group";
   const LS_DUP = "fbmp:dup";
   const LS_OPEN = "fbmp:open";
   const LS_STATS = "fbmp:stats";
@@ -122,7 +121,6 @@
   // 0 = apagada, 1 = solo título, 2 = título + descripción
   let strictMode = 0;
   let pdpConfig = PDP_DEFAULT;
-  let groupMode = "none";
   let openMode = "quick"; // "quick" = vista rápida en un diálogo, "page" = página de Facebook
   let dupMode = "group"; // "group" = una tarjeta por grupo de repetidas, "show" = mostrar todas marcadas
   let ssrRadius = null; // radio con el que Facebook armó la primera página
@@ -140,7 +138,6 @@
     if (s === true) s = 1;
     strictMode = [0, 1, 2].includes(s) ? s : 0;
     pdpConfig = store.get(LS_PDP, null) || PDP_DEFAULT;
-    groupMode = store.get(LS_GROUP, "none") === "province" ? "province" : "none";
     dupMode = store.get(LS_DUP, "group") === "show" ? "show" : "group";
     openMode = store.get(LS_OPEN, "quick") === "page" ? "page" : "quick";
   }
@@ -919,10 +916,6 @@
     ["group", "Agrupar", "Mostrar una sola tarjeta por publicación repetida del mismo vendedor"],
     ["show", "Mostrar", "Mostrar todas las repeticiones, marcadas"],
   ];
-  const GROUPS = [
-    ["none", "Nada", "Grilla normal"],
-    ["province", "Provincia", "Agrupar las publicaciones por provincia"],
-  ];
 
   function currentScope() {
     return (urlRadius() || 0) >= COUNTRY_RADIUS ? "country" : "near";
@@ -986,13 +979,6 @@
       panelEl.className = "fbmp-toggle";
       panelEl.appendChild(makeSection("scope", "Alcance", SCOPES, setScope));
       panelEl.appendChild(
-        makeSection("group", "Agrupar por", GROUPS, (v) => {
-          groupMode = v;
-          store.set(LS_GROUP, v);
-          schedule();
-        })
-      );
-      panelEl.appendChild(
         makeSection("strict", "Búsqueda estricta", STRICT_MODES, (v) => {
           strictMode = v;
           store.set(LS_STRICT, v);
@@ -1028,7 +1014,6 @@
     if (!panelEl.isConnected || panelEl.classList.contains("fbmp-floating")) placePanel();
     const sec = (k) => panelEl.querySelector('[data-section="' + k + '"]');
     syncSection(sec("scope"), currentScope());
-    syncSection(sec("group"), groupMode);
     const strictSec = sec("strict");
     strictSec.hidden = !tokens;
     const parts = [];
@@ -1061,77 +1046,74 @@
     }
   }
 
-  // ---------- agrupar por provincia ----------
-  // No se mueven nodos de Facebook (React se rompería): se usa `order` de CSS dentro de la grilla
-  // flex y se agregan encabezados que ocupan toda la fila.
-  let groupOrder = new Map(); // clave -> índice, por orden de aparición (los más cercanos primero)
-  const cellGroup = new WeakMap(); // celda -> clave (se conserva aunque Facebook vacíe la celda)
-  const ordered = new Set(); // elementos a los que les pusimos `order`
+  // ---------- filtro por provincia ----------
+  // Fila de chips arriba de la grilla, con la cantidad de publicaciones de cada provincia.
+  // Filtra ocultando celdas (como la búsqueda estricta), así la página queda corta y Facebook
+  // sigue cargando resultados solo. (Reordenar la grilla en grupos la alargaba y la carga se frenaba.)
+  let provFilter = null; // clave de provincia elegida, o null = todas
+  let chipsEl = null;
 
-  function groupName(key) {
+  function provName(key) {
     if (key === "?") return "Sin ubicación";
     return PROVINCES[key] || key;
   }
 
-  function setOrder(el, n) {
-    const v = String(n);
-    if (el.style.order !== v) el.style.order = v;
-    ordered.add(el);
+  // Cantidad por provincia de lo que se vería sin el filtro (respeta búsqueda estricta y repetidas).
+  function provinceCounts(tokens) {
+    const counts = new Map();
+    let total = 0;
+    for (const id of searchIds) {
+      const L = listings.get(id);
+      if (!L || strictState(id, L, tokens) === "hide") continue;
+      const d = dupOf.get(id);
+      if (d && dupMode === "group" && d.primary !== id) continue;
+      const key = L.state || "?";
+      counts.set(key, (counts.get(key) || 0) + 1);
+      total++;
+    }
+    return { counts, total };
   }
 
-  function clearGrouping() {
-    for (const el of ordered) el.style.order = "";
-    ordered.clear();
-    for (const h of document.querySelectorAll(".fbmp-group-head")) h.remove();
-  }
-
-  function applyGrouping(containers) {
-    for (const box of containers) {
-      const heads = new Map();
-      for (const h of box.querySelectorAll(":scope > .fbmp-group-head")) heads.set(h.dataset.key, h);
-      // Se cuenta por celda (no por tarjeta dibujada): Facebook vacía las celdas fuera de pantalla.
-      const counts = new Map();
-      const kids = box.children;
-      for (let i = 0; i < kids.length; i++) {
-        const el = kids[i];
-        if (el.classList.contains("fbmp-group-head")) continue;
-        const key = cellGroup.get(el);
-        if (key == null) {
-          setOrder(el, 9000000 + i); // cargadores y relleno: al final
-          continue;
-        }
-        setOrder(el, (groupOrder.get(key) + 1) * 100000 + i);
-        if (!el.classList.contains("fbmp-hidden") && !el.classList.contains("fbmp-dup-hidden"))
-          counts.set(key, (counts.get(key) || 0) + 1);
-      }
-      // Encabezado compacto: una "tarjeta-título" del ancho de una publicación, dentro de la fila.
-      // (Un encabezado de fila entera alargaba la página y Facebook, que solo carga más resultados
-      // cerca del final, dejaba de cargar solo.)
-      // Las celdas de Facebook son flexibles (flex + ancho mínimo/máximo): la tarjeta-título copia
-      // esas reglas de una celda visible para medir lo mismo que una publicación.
-      const ref = [...kids].find((k) => !k.classList.contains("fbmp-group-head") && k.offsetWidth > 0 && k.querySelector("a.fbmp-card"));
-      const rcs = ref ? getComputedStyle(ref) : null;
-      const sizing = rcs ? { flex: rcs.flex, minWidth: rcs.minWidth, maxWidth: rcs.maxWidth, padding: rcs.padding } : null;
-      for (const [key, gi] of groupOrder) {
-        let h = heads.get(key);
-        if (!h) {
-          h = document.createElement("div");
-          h.className = "fbmp-group-head";
-          h.dataset.key = key;
-          h.innerHTML = '<div class="fbmp-group-tile"><span class="fbmp-group-name"></span><span class="fbmp-group-count"></span></div>';
-          box.appendChild(h);
-        }
-        setOrder(h, (gi + 1) * 100000 - 1);
-        if (sizing) for (const p in sizing) if (h.style[p] !== sizing[p]) h.style[p] = sizing[p];
-        const n = counts.get(key) || 0;
-        const name = groupName(key);
-        const count = n + (n === 1 ? " publicación" : " publicaciones");
-        const nameEl = h.querySelector(".fbmp-group-name");
-        const countEl = h.querySelector(".fbmp-group-count");
-        if (nameEl.textContent !== name) nameEl.textContent = name;
-        if (countEl.textContent !== count) countEl.textContent = count;
-        h.hidden = n === 0;
-      }
+  function ensureChips(grid, tokens) {
+    if (!grid) return;
+    const { counts, total } = provinceCounts(tokens);
+    const show = counts.size > 1 || provFilter;
+    if (!chipsEl) {
+      chipsEl = document.createElement("div");
+      chipsEl.className = "fbmp-chips";
+      chipsEl.setAttribute("role", "toolbar");
+      chipsEl.setAttribute("aria-label", "Filtrar por provincia");
+      chipsEl.addEventListener("click", (e) => {
+        const b = e.target.closest(".fbmp-chip");
+        if (!b) return;
+        provFilter = b.dataset.key || null;
+        schedule();
+        // volver al principio de los resultados para ver lo filtrado
+        const top = chipsEl.getBoundingClientRect().top + scrollY - 70;
+        if (scrollY > top) window.scrollTo({ top, behavior: "smooth" });
+      });
+    }
+    if (chipsEl.nextElementSibling !== grid) grid.before(chipsEl);
+    chipsEl.hidden = !show;
+    if (!show) return;
+    const items = [["", "Todas", total]].concat(
+      [...counts.entries()].sort((a, b) => b[1] - a[1] || provName(a[0]).localeCompare(provName(b[0]))).map(([k, n]) => [k, provName(k), n])
+    );
+    if (provFilter && !counts.has(provFilter)) items.push([provFilter, provName(provFilter), 0]);
+    const sig = items.map((i) => i.join(":")).join("|") + "#" + (provFilter || "");
+    if (chipsEl.dataset.sig === sig) return;
+    chipsEl.dataset.sig = sig;
+    chipsEl.textContent = "";
+    for (const [key, name, n] of items) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "fbmp-chip";
+      b.dataset.key = key;
+      const on = (provFilter || "") === key;
+      if (on) b.classList.add("fbmp-on");
+      b.setAttribute("aria-pressed", String(on));
+      b.append(document.createTextNode(name + " "), h("span", "fbmp-chip-n", String(n)));
+      chipsEl.appendChild(b);
     }
   }
 
@@ -1147,12 +1129,11 @@
       closeDupDialog(); // se abrió una publicación desde el diálogo
       closeQuickView(true);
     } else {
-      // búsqueda distinta: empezar el agrupamiento de cero (abrir y cerrar una publicación no cuenta)
+      // búsqueda distinta: empezar de cero (abrir y cerrar una publicación no cuenta)
       const key = location.pathname + location.search;
       if (key !== lastSearchKey) {
         lastSearchKey = key;
-        groupOrder = new Map();
-        clearGrouping();
+        provFilter = null;
         searchIds = new Set();
         dupOf = new Map();
         suspicious = new Set();
@@ -1165,17 +1146,15 @@
   function process() {
     if (!location.pathname.startsWith("/marketplace")) {
       ensurePanel(false);
-      clearGrouping();
       return;
     }
     harvestScripts();
     const isSearch = /^\/marketplace\/.*search/.test(location.pathname);
     const tokens = searchTokens();
-    const grouping = isSearch && groupMode === "province";
     let hidden = 0;
     let checking = 0;
     let dupHidden = 0;
-    const containers = new Set();
+    let grid = null;
     const anchors = document.querySelectorAll('a[href*="/marketplace/item/"]');
     if (isSearch) {
       for (const a of anchors) {
@@ -1218,16 +1197,13 @@
         if (cell.classList.contains("fbmp-dup-hidden") !== dupHide) cell.classList.toggle("fbmp-dup-hidden", dupHide);
         ensureStack(cell, a, stacked);
         ensureBadges(cell, isSearch ? dupBadges(id, info) : []);
-        if (grouping) {
-          const key = (info && info.state) || "?";
-          cellGroup.set(cell, key);
-          if (!groupOrder.has(key)) groupOrder.set(key, groupOrder.size);
-          if (cell.parentElement) containers.add(cell.parentElement);
-        }
+        const provHide = !!(isSearch && provFilter && info && (info.state || "?") !== provFilter);
+        if (cell.classList.contains("fbmp-prov-hidden") !== provHide) cell.classList.toggle("fbmp-prov-hidden", provHide);
+        if (!grid && isSearch) grid = cell.parentElement;
       }
     }
-    if (grouping) applyGrouping(containers);
-    else if (ordered.size) clearGrouping();
+    if (isSearch) ensureChips(grid, tokens);
+    else if (chipsEl) chipsEl.hidden = true;
     ensurePanel(isSearch, tokens, hidden, checking, dupHidden);
   }
 
