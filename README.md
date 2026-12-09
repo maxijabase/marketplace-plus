@@ -36,8 +36,9 @@ resultados.
 - **‹ Anterior / Siguiente ›** (o ↑ / ↓) para recorrer los resultados sin cerrar el diálogo. La
   siguiente publicación se carga de antemano, así abre al instante.
 - Si el vendedor la publicó varias veces, se listan las otras para abrirlas ahí mismo.
-- **Enviar mensaje** abre la publicación en Facebook para escribirle al vendedor. También están
-  **Abrir en pestaña nueva** y **Copiar enlace**.
+- **Enviar mensaje** abre la publicación de Facebook en otra pestaña, para escribirle al vendedor sin
+  perder la búsqueda. También está **Copiar enlace**.
+- Si Facebook no responde, se puede **Reintentar** ahí mismo o abrirla en Facebook.
 - Se cierra con Esc, con la ×, tocando afuera o con **Atrás** del navegador.
 - **Ctrl/Cmd + clic** o clic del medio siguen abriendo la página de Facebook. Y desde el panel se puede
   volver al comportamiento de siempre ("Al abrir una publicación: Página").
@@ -46,13 +47,14 @@ resultados.
 
 <img src="docs/img/panel.png" alt="Panel de la extensión en la barra lateral" width="360" align="right">
 
-Debajo del buscador nativo:
+Debajo del buscador nativo (o arriba de los resultados, si la ventana es angosta):
 
 - **Alcance: Cerca · Todo el país.** Para buscar algo raro en todo el país sin probar ciudades y radios
-  a mano. "Todo el país" usa la misma búsqueda de Facebook con un radio de 3000 km.
+  a mano. Se mantiene en cada búsqueda nueva. "Cerca" es el radio que tengas en Facebook.
 - **Búsqueda estricta: No · Título · Título + descripción.** Marketplace devuelve cualquier cosa ("honda
   civic" trae Corolla y Accord). En modo estricto solo quedan las publicaciones que tienen **todas** las
-  palabras buscadas en el título, o también en la descripción. Muestra cuántas ocultó.
+  palabras buscadas en el título, o también en la descripción. Compara palabras enteras ("gol" no es
+  "Golf"), sin distinguir tildes, plurales ni guiones ("F-100" es "f100"). Muestra cuántas ocultó.
 - **Repetidas: Agrupar · Mostrar.** Junta las publicaciones que el mismo vendedor repite.
 - **Al abrir una publicación: Vista rápida · Página.**
 - Al pie: cuántos pedidos le hizo hoy la extensión a Facebook y cuántos datos salieron de la caché.
@@ -66,14 +68,17 @@ Debajo del buscador nativo:
 Arriba de los resultados aparece una fila de **chips con cada provincia y cuántas publicaciones tiene**,
 de mayor a menor. Tocando una se ven solo las de esa provincia; "Todas" vuelve a mostrar todo. Las
 cantidades se actualizan a medida que llegan resultados y respetan la búsqueda estricta y las
-repetidas. La fila queda fija arriba al hacer scroll.
+repetidas. La fila queda fija arriba al hacer scroll, y la provincia elegida se mantiene al cambiar
+otros filtros. Si no entran todas, "Ver todas" despliega el resto.
 
 Filtrar (en vez de reordenar la grilla en grupos) mantiene la página corta, así Facebook sigue
 cargando resultados solo: Marketplace solo pide más cuando el final de la página está cerca.
 
-Además corrige un bug de Marketplace: **al hacer scroll, Facebook pide las páginas siguientes siempre
-con 500 km**, sin importar el radio que elegiste. Por eso una búsqueda de 20 km termina mostrando cosas
-de otras provincias. La extensión corrige ese pedido para que use tu radio.
+**Cómo funciona el alcance:** la primera tanda de resultados la arma el servidor de Facebook, con un tope
+de 500 km que no se puede cambiar. Las siguientes las pide la página, y ahí la extensión corrige el
+radio: todo el país, o el tuyo si elegiste "Cerca" (Facebook las pedía con 500 km aunque hubieras
+elegido 20). La limitación: si en la primera tanda no hay ningún resultado, Facebook no sigue buscando
+más lejos. El panel lo avisa, y la salida es cambiar la ciudad en el filtro de ubicación.
 
 ### Publicaciones repetidas
 
@@ -81,14 +86,15 @@ de otras provincias. La extensión corrige ese pedido para que use tu radio.
 |---|---|
 | ![Publicaciones repetidas apiladas en una sola tarjeta](docs/img/repetidas.png) | ![Diálogo con todas las publicaciones repetidas](docs/img/repetidas-dialogo.png) |
 
-Cuando un vendedor publica lo mismo varias veces, queda **una sola tarjeta** (la más nueva), dibujada
+Cuando un vendedor publica lo mismo varias veces, queda **una sola tarjeta** (la más nueva de las que
+pasan los filtros), dibujada
 como una **pila** con las demás asomando atrás. El botón **Ver las N** abre un diálogo con todas: foto,
 título, precio, lugar, hace cuánto se publicó y si ya la viste. Se cierra con Esc, con la × o tocando
 afuera.
 
-Cómo decide que dos publicaciones son iguales:
-- mismo vendedor y títulos casi iguales (sin contar palabras como "vendo", "permuto", "urgente"), o
-- mismo vendedor, mismo precio y títulos parecidos.
+Dos publicaciones son iguales si son del mismo vendedor, el precio es parecido y un título contiene al
+otro (sin contar palabras como "vendo" o "urgente"). Nunca si difieren en el año, el rodado u otro
+número, o en el lado (izquierda/derecha): es peor esconder un auto distinto que mostrar uno repetido.
 
 También avisa:
 - **⚠ Aviso copiado:** otro vendedor publicó exactamente el mismo título y precio, algo típico de
@@ -141,8 +147,11 @@ publicación.
 | `dev-reload.js`, `dev-ping.js` | Solo para desarrollo: recargan la extensión sola cuando cambian sus archivos. Hay que sacarlos (junto con su entrada en `manifest.json`) antes de publicarla. |
 
 La grilla de Facebook está hecha con React y dibuja solo las tarjetas visibles. Por eso la extensión
-nunca mueve nodos de Facebook: para agrupar usa `order` de CSS y agrega encabezados y etiquetas como
-elementos propios.
+nunca mueve nodos de Facebook: oculta celdas con CSS y agrega los chips y las etiquetas como elementos
+propios.
+
+Los datos de las publicaciones llegan por tres caminos: el JSON de la página al cargarla, las respuestas
+de `/api/graphql/` y, al buscar desde el buscador de Marketplace, `/ajax/route-definition/`.
 
 > Facebook cambia su código seguido. Si algo deja de funcionar, lo más probable es que haya cambiado
 > el nombre o la forma de alguna consulta interna (`CometMarketplaceSearchContentPaginationQuery`,

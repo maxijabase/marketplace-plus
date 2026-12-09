@@ -24,13 +24,16 @@ document.addEventListener("fbmp:set", (e) => {
 });
 document.addEventListener("fbmp:request", sendAll);
 
-// Otra pestaña marcó publicaciones como vistas: avisarle a inject.js para que las sume a su lista.
-// Sin esto cada pestaña guardaba la suya entera y pisaba la de las demás. Las preferencias del panel
-// no se sincronizan a propósito: cambiar un filtro no debería alterar las otras pestañas abiertas.
+// Avisarle a inject.js lo que cambió en otra pestaña: publicaciones vistas (si no, cada pestaña pisaba la
+// lista de las demás), contador de pedidos y las consultas de Facebook aprendidas al abrir una publicación.
+// Las preferencias del panel no se sincronizan a propósito: cambiar un filtro no debería alterar las otras
+// pestañas abiertas.
+const SHARED = ["fbmp:seen", "fbmp:stats", "fbmp:pdp", "fbmp:media"];
 chrome.storage.onChanged.addListener((changes, area) => {
-  const c = area === "local" && changes["fbmp:seen"];
-  if (c && c.newValue)
-    document.dispatchEvent(new CustomEvent("fbmp:load", { detail: JSON.stringify({ "fbmp:seen": c.newValue }) }));
+  if (area !== "local") return;
+  const own = {};
+  for (const k of SHARED) if (changes[k] && changes[k].newValue !== undefined) own[k] = changes[k].newValue;
+  if (Object.keys(own).length) document.dispatchEvent(new CustomEvent("fbmp:load", { detail: JSON.stringify(own) }));
 });
 
 document.addEventListener("fbmp:cache-get", (e) => {

@@ -24,7 +24,9 @@ img.fbmp-img {
 a.fbmp-card {
   position: relative;
 }
-a.fbmp-seen::before {
+/* en la grilla la marca va con las demás etiquetas (arriba a la derecha, sin tapar "Recién publicado");
+   esto es para las tarjetas sueltas */
+a.fbmp-seen-plain::before {
   content: "✓ Visto";
   position: absolute;
   top: 8px;
@@ -45,10 +47,19 @@ a.fbmp-seen img {
 .fbmp-hidden {
   display: none !important;
 }
-/* Publicación cuyo título no coincide, mientras se revisa la descripción */
+/* Publicación cuyo título no coincide: aparece recién si la descripción lo confirma */
 .fbmp-checking {
-  opacity: 0.35;
-  transition: opacity 0.2s;
+  display: none !important;
+}
+.fbmp-tail {
+  padding: 20px 0;
+  text-align: center;
+}
+.fbmp-tail-text {
+  position: sticky;
+  top: 50vh;
+  color: var(--secondary-text, #65676b);
+  font: 600 14px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 .fbmp-toggle {
   margin: 8px 16px 4px;
@@ -59,13 +70,29 @@ a.fbmp-seen img {
   font: 600 14px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
   user-select: none;
 }
-.fbmp-toggle.fbmp-floating {
-  position: fixed;
-  left: 16px;
-  bottom: 16px;
-  z-index: 9999;
-  margin: 0;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.2);
+/* ventana angosta, sin barra lateral: arriba de la grilla */
+.fbmp-toggle.fbmp-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 8px 4px 12px;
+}
+.fbmp-inline .fbmp-section {
+  flex: 1 1 220px;
+  margin-top: 0;
+}
+.fbmp-inline .fbmp-stats {
+  flex: 1 0 100%;
+  margin-top: 0;
+}
+.fbmp-note {
+  margin: 8px 0 0;
+  font-weight: 400;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.fbmp-note:empty {
+  display: none;
 }
 .fbmp-toggle-head {
   display: flex;
@@ -124,7 +151,7 @@ a.fbmp-seen img {
   top: 56px;
   z-index: 5;
   display: flex;
-  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 8px;
   margin: 0 0 12px;
   padding: 10px 4px;
@@ -134,7 +161,37 @@ a.fbmp-seen img {
 .fbmp-chips[hidden] {
   display: none;
 }
+/* una sola fila; "Ver todas" la despliega */
+.fbmp-chips-row {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.fbmp-open .fbmp-chips-row {
+  flex-wrap: wrap;
+}
+.fbmp-chips-more {
+  flex: none;
+  padding: 8px 4px;
+  border: 0;
+  background: none;
+  color: var(--blue-link, #0064d1);
+  font: 600 14px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
+  cursor: pointer;
+}
+.fbmp-chips-more[hidden] {
+  display: none;
+}
+.fbmp-chips-more:hover {
+  text-decoration: underline;
+}
 .fbmp-chip {
+  flex: none;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -204,6 +261,9 @@ button.fbmp-badge {
 button.fbmp-badge:hover {
   filter: brightness(1.1);
 }
+.fbmp-badge-seen {
+  pointer-events: none; /* el clic es para la tarjeta */
+}
 .fbmp-badge-warn {
   background: #b54708;
 }
@@ -226,7 +286,8 @@ button.fbmp-badge:hover {
   z-index: 0;
   box-sizing: border-box;
   border: 1px solid var(--divider, #ced0d4);
-  border-radius: 8px;
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
   pointer-events: none;
 }
 .fbmp-stack-layer[data-n="1"] {
@@ -274,6 +335,7 @@ button.fbmp-badge:hover {
 }
 .fbmp-dialog-head h2 {
   flex: 1;
+  color: inherit; /* Facebook les pone un color fijo a los títulos, ilegible en modo oscuro */
   margin: 0;
   font-family: inherit;
   font-size: 20px;
@@ -373,6 +435,7 @@ button.fbmp-badge:hover {
 /* ---------- Vista rápida ---------- */
 html.fbmp-noscroll {
   overflow: hidden !important;
+  scrollbar-gutter: stable; /* que la página no se corra al desaparecer la barra de scroll */
 }
 .fbmp-qv-overlay {
   position: fixed;
@@ -578,6 +641,7 @@ html.fbmp-noscroll {
 }
 .fbmp-qv-title {
   margin: 0 0 6px;
+  color: inherit;
   font-family: inherit;
   font-size: 22px;
   font-weight: 700;
@@ -622,6 +686,7 @@ html.fbmp-noscroll {
 }
 .fbmp-qv-section h3 {
   margin: 0 0 8px;
+  color: inherit;
   font-family: inherit;
   font-size: 17px;
   font-weight: 700;
@@ -914,4 +979,25 @@ a.fbmp-card:hover .fbmp-info-title {
   align-items: baseline;
   justify-content: space-between;
   gap: 2px 8px;
+}
+
+/* Foco visible con teclado, y sin animaciones si el sistema lo pide */
+.fbmp-chip:focus-visible,
+.fbmp-chips-more:focus-visible,
+.fbmp-qv button:focus-visible,
+.fbmp-qv a:focus-visible,
+.fbmp-dialog button:focus-visible,
+.fbmp-dialog a:focus-visible,
+.fbmp-lb button:focus-visible,
+.fbmp-stats-clear:focus-visible {
+  outline: 2px solid var(--primary-button-background, #0866ff);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fbmp-qv-skeleton {
+    animation: none;
+  }
+  .fbmp-qv-zoomhint {
+    transition: none;
+  }
 }

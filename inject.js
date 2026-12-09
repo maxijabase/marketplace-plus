@@ -1,5 +1,5 @@
 // Marketplace Plus — corre en el contexto de la página (world: MAIN) desde document_start.
-// Lee los datos que Facebook ya descarga (JSON embebido + respuestas de /api/graphql/)
+// Lee los datos que Facebook ya descarga (JSON embebido + /api/graphql/ + /ajax/route-definition/)
 // y mejora la grilla nativa sin reemplazarla.
 (() => {
   if (window.__fbmpLoaded) return;
@@ -8,7 +8,8 @@
   const LS_SEEN = "fbmp:seen";
   const LS_STRICT = "fbmp:strict";
   const LS_PDP = "fbmp:pdp";
-  const LS_NEAR = "fbmp:nearRadius"; // radio que tenías antes de pasar a "Todo el país"
+  const LS_MEDIA = "fbmp:media";
+  const LS_SCOPE = "fbmp:scope";
   const LS_DUP = "fbmp:dup";
   const LS_OPEN = "fbmp:open";
   const LS_STATS = "fbmp:stats";
@@ -123,6 +124,7 @@
   let pdpConfig = PDP_DEFAULT;
   let openMode = "quick"; // "quick" = vista rápida en un diálogo, "page" = página de Facebook
   let dupMode = "group"; // "group" = una tarjeta por grupo de repetidas, "show" = mostrar todas marcadas
+  let scopePref = "near"; // "near" = radio de Facebook, "country" = todo el país
   let ssrRadius = null; // radio con el que Facebook armó la primera página
 
   function applyStored() {
@@ -140,13 +142,20 @@
     if (s === true) s = 1;
     strictMode = [0, 1, 2].includes(s) ? s : 0;
     pdpConfig = store.get(LS_PDP, null) || PDP_DEFAULT;
+    mediaDocId = store.get(LS_MEDIA, null) || mediaDocId;
+    scopePref = store.get(LS_SCOPE, "near") === "country" ? "country" : "near";
     dupMode = store.get(LS_DUP, "group") === "show" ? "show" : "group";
     openMode = store.get(LS_OPEN, "quick") === "page" ? "page" : "quick";
   }
 
   document.addEventListener("fbmp:load", (e) => {
     try {
-      Object.assign(mem, JSON.parse(e.detail));
+      const data = JSON.parse(e.detail);
+      // contador de pedidos: otra pestaña (o un aviso atrasado de esta) no puede hacerlo retroceder
+      const mine = mem[LS_STATS];
+      const theirs = data[LS_STATS];
+      if (mine && theirs && mine.day === theirs.day && mine.n > theirs.n) delete data[LS_STATS];
+      Object.assign(mem, data);
     } catch {}
     applyStored();
     schedule();
@@ -167,7 +176,7 @@
   }
 
   // ---------- datos de publicaciones ----------
-  const listings = new Map(); // id -> { title, photoId }
+  const listings = new Map(); // id -> { title, price, state, seller, ct, at... } (at: cuándo llegó)
 
   // La portada, al hacer scroll, trae las publicaciones con otra forma: { entity_id, data: { title, price }, ... }
   // y los importes multiplicados por 100. Solo se convierten pesos (lo verificado): el multiplicador
@@ -193,6 +202,7 @@
       strike: strike || 0,
       strikeText: text(strike),
       ct: (o.listing && o.listing.creation_time) || prev.ct,
+      at: Date.now(),
     });
   }
   const hasListings = (t) => t.indexOf("marketplace_listing_title") !== -1 || t.indexOf('"product_item_id"') !== -1;
@@ -231,6 +241,7 @@
             ? o.custom_sub_titles_with_rendering_flags.map((x) => x && (x.subtitle || x.text)).filter((x) => typeof x === "string" && x)
             : prev.subs || [],
           ct: o.creation_time || prev.ct,
+          at: Date.now(),
         });
       } else if (o.entity_id && o.data && typeof o.data.title === "string") {
         harvestFeedItem(o);
@@ -244,14 +255,22 @@
 
   function harvestText(txt) {
     if (!txt || !hasListings(txt)) return;
-    txt = txt.replace(/^for \(;;\);/, "");
     for (const line of txt.split("\n")) {
-      if (!line.trim()) continue;
+      if (!hasListings(line)) continue;
       try {
-        harvest(JSON.parse(line));
+        harvest(JSON.parse(line.replace(/^for \(;;\);/, ""))); // en route-definition cada línea trae el prefijo
       } catch {}
     }
     schedule();
+  }
+
+  // Al buscar desde el buscador de Marketplace, la primera tanda de resultados no llega por GraphQL
+  // sino junto con la definición de la página (/ajax/route-definition/).
+  const isRouteUrl = (u) => !!u && u.indexOf("/ajax/") !== -1 && u.indexOf("route-definition") !== -1;
+  function harvestRoute(txt) {
+    const rm = txt && txt.match(/"filter_radius_km":(\d+)/);
+    if (rm) ssrRadius = Number(rm[1]);
+    harvestText(txt);
   }
 
   const parsedScripts = new WeakSet();
@@ -270,11 +289,12 @@
   }
 
   // ---------- interceptar GraphQL ----------
-  // Facebook pide las páginas siguientes de una búsqueda siempre con 500 km, sin importar el radio
-  // elegido. Se corrige el pedido antes de que salga para que use el radio de la primera página.
+  // Facebook pide las páginas siguientes de una búsqueda con 500 km, sin importar el radio elegido.
+  // Se corrige el pedido antes de que salga: "Todo el país" usa 3000 km y "Cerca" el de la primera
+  // página. (La primera página la arma el servidor, con un tope de 500 km que no se puede cambiar.)
   function rewriteRequest(body) {
     if (typeof body !== "string" || body.indexOf(SEARCH_PAGINATION) === -1) return body;
-    const radius = urlRadius() || ssrRadius;
+    const radius = currentScope() === "country" ? COUNTRY_RADIUS : nearRadius();
     if (!radius) return body;
     try {
       const p = new URLSearchParams(body);
@@ -302,8 +322,9 @@
         const rm = (p.get("variables") || "").match(/"filter_radius_km":(\d+)/);
         if (rm) ssrRadius = Number(rm[1]);
       }
-      if (name === MEDIA_NAME && p.get("doc_id")) {
+      if (name === MEDIA_NAME && p.get("doc_id") && p.get("doc_id") !== mediaDocId) {
         mediaDocId = p.get("doc_id");
+        store.set(LS_MEDIA, mediaDocId);
       }
       if (name === PDP_NAME && p.get("doc_id")) {
         // Abriste una publicación: guardar la consulta actual de Facebook y la lista de código cargado.
@@ -334,6 +355,12 @@
       });
       return XS.call(this, body);
     }
+    if (isRouteUrl(this.__fbmpUrl))
+      this.addEventListener("load", () => {
+        try {
+          if (this.responseType === "" || this.responseType === "text") harvestRoute(this.responseText);
+        } catch {}
+      });
     return XS.apply(this, arguments);
   };
 
@@ -353,6 +380,8 @@
       if (url && url.indexOf("/api/graphql") !== -1) {
         noteRequest(init && init.body);
         p.then((r) => r.clone().text().then(harvestText)).catch(() => {});
+      } else if (isRouteUrl(url)) {
+        p.then((r) => r.clone().text().then(harvestRoute)).catch(() => {});
       }
     } catch {}
     return p;
@@ -448,16 +477,18 @@
   const descriptions = new Map(); // id -> texto | "" (no tiene) | null (no se pudo saber)
   const details = new Map(); // id -> detalle de la publicación (ver fetchDetails) | null
   const KINDS = {
-    photo: { mem: fullPhoto, prefix: "c:p:", fetch: (id) => fetchPhoto(id), ttl: (v) => (v ? photoTtl(v) : DAY) },
+    // api: qué consulta usa. Si una falla, espera solo esa (ver pump).
+    photo: { api: "media", mem: fullPhoto, prefix: "c:p:", fetch: (id) => fetchPhoto(id), ttl: (v) => (v ? photoTtl(v) : DAY) },
     gallery: {
+      api: "media",
       mem: galleries,
       prefix: "c:g:",
       fetch: (id) => fetchGallery(id),
       ttl: (v) => (v && v.length ? Math.min(...v.map(photoTtl)) : DAY),
     },
-    desc: { mem: descriptions, prefix: "c:d:", fetch: (id) => fetchDesc(id), ttl: (v) => (v ? 7 * DAY : DAY) },
+    desc: { api: "pdp", mem: descriptions, prefix: "c:d:", fetch: (id) => fetchDesc(id), ttl: (v) => (v ? 7 * DAY : DAY) },
     // el precio y el estado cambian: el detalle se guarda menos tiempo que la descripción
-    details: { mem: details, prefix: "c:v:", fetch: (id) => fetchDetailsKind(id), ttl: () => DAY },
+    details: { api: "pdp", mem: details, prefix: "c:v:", fetch: (id) => fetchDetailsKind(id), ttl: () => DAY },
   };
 
   const known = new Set(); // "kind:id" ya pedidos (a la caché o a la red)
@@ -486,14 +517,16 @@
   }
 
   // Olvidar lo guardado de una publicación y volver a pedírselo a Facebook.
+  function forget(kind, id) {
+    const k = kind + ":" + id;
+    KINDS[kind].mem.delete(id);
+    known.delete(k);
+    fetchedAt.delete(k);
+    bypass.add(k);
+  }
   function refreshListing(id) {
-    for (const kind in KINDS) {
-      const k = kind + ":" + id;
-      KINDS[kind].mem.delete(id);
-      known.delete(k);
-      fetchedAt.delete(k);
-      bypass.add(k);
-    }
+    for (const kind in KINDS) forget(kind, id);
+    strictDone.delete(id);
     document.dispatchEvent(
       new CustomEvent("fbmp:cache-del", { detail: JSON.stringify(Object.values(KINDS).map((K) => K.prefix + id)) })
     );
@@ -505,6 +538,7 @@
     known.clear();
     fetchedAt.clear();
     stats.cacheHits = 0;
+    strictDone.clear();
     document.dispatchEvent(new CustomEvent("fbmp:cache-clear"));
   }
 
@@ -574,8 +608,7 @@
   const netQueue = [];
   let netActive = 0;
   let lastStart = 0;
-  let backoffUntil = 0;
-  let failStreak = 0;
+  const backoff = { media: { until: 0, streak: 0 }, pdp: { until: 0, streak: 0 } };
   let pumpTimer = 0;
 
   function pumpLater(ms) {
@@ -587,19 +620,22 @@
     if (!tplBody) return pumpLater(500); // todavía no hay un pedido de Facebook para copiar la sesión
     if (document.hidden) return; // se retoma en visibilitychange
     const now = Date.now();
-    if (now < backoffUntil) return pumpLater(backoffUntil - now);
     if (netActive >= MAX_PARALLEL) return;
     const wait = lastStart + MIN_GAP_MS - now;
     if (wait > 0) return pumpLater(wait);
-    const job = netQueue.shift();
+    // el primero de la cola cuya consulta no esté en espera por errores
+    const at = netQueue.findIndex((j) => now >= backoff[KINDS[j.kind].api].until);
+    if (at < 0) return pumpLater(Math.max(100, Math.min(...netQueue.map((j) => backoff[KINDS[j.kind].api].until)) - now));
+    const job = netQueue.splice(at, 1)[0];
     const K = KINDS[job.kind];
+    const B = backoff[K.api];
     if (K.mem.has(job.id)) return pump(); // llegó de yapa con otro pedido
     lastStart = now;
     netActive++;
     countRequest();
     K.fetch(job.id)
       .then((v) => {
-        failStreak = 0;
+        B.streak = 0;
         fetchedAt.set(job.kind + ":" + job.id, Date.now());
         bypass.delete(job.kind + ":" + job.id);
         setMem(job.kind, job.id, v);
@@ -609,9 +645,10 @@
       .catch((err) => {
         if (err instanceof FbError || (err && err.name === "TypeError")) {
           // Facebook falló o limitó: esperar cada vez más antes de seguir (2 s, 4 s, 8 s… hasta 2 min)
-          failStreak++;
-          backoffUntil = Date.now() + Math.min(2 * MIN, 1000 * 2 ** failStreak);
-          if (++job.tries < MAX_TRIES) return netQueue.push(job);
+          B.streak++;
+          B.until = Date.now() + Math.min(2 * MIN, 1000 * 2 ** B.streak);
+          if (++job.tries < MAX_TRIES)
+            return priority.has(job.kind + ":" + job.id) ? netQueue.unshift(job) : netQueue.push(job);
         }
         setMem(job.kind, job.id, null);
       })
@@ -637,12 +674,12 @@
   }
 
   function pdpTarget(j) {
-    if (!j || !j.data) {
-      if (j && j.errors) throw new FbError(j.errors[0] && j.errors[0].message);
-      return null;
-    }
-    const page = j.data.viewer && j.data.viewer.marketplace_product_details_page;
-    return (page && page.target) || null;
+    // Facebook puede avisar un error de tres formas: { error }, { errors } o { data: {...null}, errors }
+    if (j && j.error) throw new FbError(j.errorSummary || String(j.error));
+    const page = j && j.data && j.data.viewer && j.data.viewer.marketplace_product_details_page;
+    const target = (page && page.target) || null;
+    if (!target && j && j.errors && j.errors.length) throw new FbError(j.errors[0] && j.errors[0].message);
+    return target;
   }
 
   // Todas las fotos de una publicación, sin recorte (consulta liviana de la galería, ~6 KB).
@@ -774,12 +811,40 @@
     return m ? m[1] : null;
   }
 
+  // Palabras para la búsqueda estricta: sin tildes ni signos, y separando letras de números, así
+  // "F-100", "F100" y "f 100" son lo mismo.
+  const ALIAS = { vw: "volkswagen", chevy: "chevrolet" };
+  function strictWords(text) {
+    return norm(text)
+      .replace(/([a-z])(?=\d)|(\d)(?=[a-z])/g, "$1$2 ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim()
+      .split(" ")
+      .filter(Boolean)
+      .map((w) => ALIAS[w] || w);
+  }
+  // Palabras enteras ("gol" no es "golf"), aceptando singular y plural.
+  function hasWord(set, w) {
+    if (set.has(w)) return true;
+    if (/\d/.test(w) || w.length < 3) return false;
+    if (set.has(w + "s") || set.has(w + "es")) return true;
+    return w.length > 3 && ((w.endsWith("s") && set.has(w.slice(0, -1))) || (w.endsWith("es") && set.has(w.slice(0, -2))));
+  }
+  const SMALL = new Set("de del la el los las para con en y un una".split(" "));
+
+  const isSearchPath = () => /^\/marketplace\/.*search/.test(location.pathname);
+  // páginas con grilla de publicaciones (portada, categorías, búsqueda), no las de gestión ni una publicación
+  const isGridPath = () =>
+    /^\/marketplace(\/|$)/.test(location.pathname) &&
+    !/^\/marketplace\/(item|you|inbox|create|profile|notifications|status|selling|buying|saved|help|edit)(\/|$)/.test(location.pathname);
+
+  function searchQuery() {
+    return isSearchPath() ? norm(new URLSearchParams(location.search).get("query") || "") : "";
+  }
   function searchTokens() {
-    if (!/^\/marketplace\/.*search/.test(location.pathname)) return null;
-    const q = new URLSearchParams(location.search).get("query");
-    if (!q) return null;
-    const t = norm(q).split(" ").filter(Boolean);
-    return t.length ? t : null;
+    const all = strictWords(searchQuery());
+    const t = all.filter((w) => !SMALL.has(w));
+    return t.length ? t : all.length ? all : null;
   }
 
   // ---------- texto de la tarjeta ----------
@@ -818,6 +883,17 @@
     return "";
   }
 
+  const isFree = (L) => L.price === 0 || /^(gratis|free)$/i.test(L.priceText || "");
+  // % de rebaja, solo si tiene sentido (a veces el "precio anterior" está en otra moneda)
+  function discount(L) {
+    return L.strikeText && L.strike > L.price && L.price > 0 && L.strike <= L.price * 3 ? Math.round((1 - L.price / L.strike) * 100) : 0;
+  }
+  // "Alta Gracia, Córdoba"; "Córdoba, Córdoba" -> "Córdoba"
+  function placeName(city, state) {
+    const province = PROVINCES[state] || state || "";
+    return (city && norm(city) === norm(province) ? [city] : [city, province]).filter(Boolean).join(", ");
+  }
+
   function ensureInfo(a, L) {
     if (!L.title && !L.priceText) return false;
     let block = nativeBlock.get(a);
@@ -826,7 +902,7 @@
       if (!block) return false;
       nativeBlock.set(a, block);
     }
-    const free = L.price === 0 || /^(gratis|free)$/i.test(L.priceText || "");
+    const free = isFree(L);
     // respaldo: si los datos no traen el precio, usar el que muestra Facebook en la tarjeta
     let priceText = L.priceText;
     if (!priceText && !free) priceText = nativePrice(block);
@@ -845,11 +921,8 @@
     }
     if (box.previousElementSibling !== block) block.after(box);
 
-    // la rebaja solo si tiene sentido (a veces el "precio anterior" está en otra moneda)
-    const off = L.strikeText && L.strike > L.price && L.price > 0 && L.strike <= L.price * 3 ? Math.round((1 - L.price / L.strike) * 100) : 0;
-    const province = PROVINCES[L.state] || L.state || "";
-    // "Córdoba, Córdoba" -> "Córdoba"
-    const place = (L.city && norm(L.city) === norm(province) ? [L.city] : [L.city, province]).filter(Boolean).join(", ");
+    const off = discount(L);
+    const place = placeName(L.city, L.state);
     const when = ago(L.ct);
     // en propiedades Facebook repite la ubicación como subtítulo: ya está en la última línea
     const subs = (L.subs || []).filter((x) => norm(x) !== norm([L.city, L.state].filter(Boolean).join(", ")));
@@ -970,7 +1043,7 @@
   ];
   const SCOPES = [
     ["near", "Cerca", "Usar la ubicación y el radio que elegiste en Marketplace"],
-    ["country", "Todo el país", "Buscar en todo el país (radio de " + COUNTRY_RADIUS + " km)"],
+    ["country", "Todo el país", "Facebook empieza con lo más cercano y la extensión sigue con todo el país"],
   ];
   const OPENS = [
     ["quick", "Vista rápida", "Abrir las publicaciones en un diálogo, sin salir de la búsqueda (Ctrl+clic abre la página)"],
@@ -981,22 +1054,24 @@
     ["show", "Mostrar", "Mostrar todas las repeticiones, marcadas"],
   ];
 
+  // El alcance es una preferencia de la extensión: se mantiene en cada búsqueda nueva. No se usa el
+  // radio de la URL, porque Facebook lo limita a 500 km y lo pierde al buscar otra cosa.
   function currentScope() {
-    return (urlRadius() || 0) >= COUNTRY_RADIUS ? "country" : "near";
+    return scopePref === "country" || (urlRadius() || 0) >= COUNTRY_RADIUS ? "country" : "near";
+  }
+  function nearRadius() {
+    const r = urlRadius();
+    return r && r < COUNTRY_RADIUS ? r : ssrRadius;
   }
 
   function setScope(scope) {
     if (scope === currentScope()) return;
+    scopePref = scope;
+    store.set(LS_SCOPE, scope);
     const u = new URL(location.href);
-    if (scope === "country") {
-      store.set(LS_NEAR, urlRadius() || ssrRadius);
-      u.searchParams.set("radius", String(COUNTRY_RADIUS));
-    } else {
-      const prev = store.get(LS_NEAR, null);
-      if (prev && prev < COUNTRY_RADIUS) u.searchParams.set("radius", String(prev));
-      else u.searchParams.delete("radius");
-    }
-    location.assign(u.href); // Facebook vuelve a armar la búsqueda con el radio nuevo
+    if ((urlRadius() || 0) >= COUNTRY_RADIUS) u.searchParams.delete("radius");
+    // rearmar la búsqueda desde cero, dando tiempo a que se guarde la preferencia
+    setTimeout(() => (u.href === location.href ? location.reload() : location.assign(u.href)), 200);
   }
 
   function makeSection(key, label, options, onPick) {
@@ -1032,7 +1107,9 @@
     if (count.textContent !== (countText || "")) count.textContent = countText || "";
   }
 
-  function ensurePanel(show, tokens, hidden, checking, dupHidden) {
+  const plural = (n, one, many) => n + " " + (n === 1 ? one : many);
+
+  function ensurePanel(show, isSearch, tokens, view, grid, empty) {
     if (!show) {
       if (panelEl) panelEl.remove();
       panelEl = null;
@@ -1041,7 +1118,9 @@
     if (!panelEl) {
       panelEl = document.createElement("div");
       panelEl.className = "fbmp-toggle";
-      panelEl.appendChild(makeSection("scope", "Alcance", SCOPES, setScope));
+      const scope = makeSection("scope", "Alcance", SCOPES, setScope);
+      scope.appendChild(h("p", "fbmp-note"));
+      panelEl.appendChild(scope);
       panelEl.appendChild(
         makeSection("strict", "Búsqueda estricta", STRICT_MODES, (v) => {
           strictMode = v;
@@ -1074,26 +1153,39 @@
       st.title = "Pedidos que la extensión le hizo hoy a Facebook (fotos sin recorte y descripciones) y cuántos datos salieron de la caché en esta pestaña";
       panelEl.appendChild(st);
     }
-    // si se creó antes que la barra lateral quedó flotando: reubicarlo apenas aparezca el buscador
-    if (!panelEl.isConnected || panelEl.classList.contains("fbmp-floating")) placePanel();
+    placePanel(grid);
     const sec = (k) => panelEl.querySelector('[data-section="' + k + '"]');
-    syncSection(sec("scope"), currentScope());
+    // fuera de una búsqueda solo tiene sentido elegir cómo se abren las publicaciones
+    const scopeSec = sec("scope");
+    scopeSec.hidden = sec("dup").hidden = !isSearch;
+    syncSection(scopeSec, currentScope());
+    const near = scopeSec.querySelector('[data-value="near"]');
+    const nearTxt = "Cerca" + (nearRadius() ? " (" + nearRadius() + " km)" : "");
+    if (near.textContent !== nearTxt) near.textContent = nearTxt;
+    const note = scopeSec.querySelector(".fbmp-note");
+    const noteTxt =
+      empty && currentScope() === "country"
+        ? "Facebook empieza buscando hasta " + (ssrRadius || 500) + " km y ahí no encontró nada, así que no sigue más lejos. Probá cambiando la ciudad en el filtro de ubicación."
+        : "";
+    if (note.textContent !== noteTxt) note.textContent = noteTxt;
     const strictSec = sec("strict");
     strictSec.hidden = !tokens;
     const parts = [];
-    if (strictMode && hidden) parts.push(hidden + " ocultas");
-    if (strictMode === 2 && checking) parts.push("revisando " + checking + "…");
+    if (strictMode && view.hidden) parts.push(plural(view.hidden, "oculta", "ocultas"));
+    if (strictMode === 2 && view.checking) parts.push("revisando " + view.checking + "…");
     syncSection(strictSec, strictMode, parts.join(" · "));
-    syncSection(sec("dup"), dupMode, dupHidden ? dupHidden + " agrupadas" : "");
+    syncSection(sec("dup"), dupMode, view.dupHidden ? plural(view.dupHidden, "agrupada", "agrupadas") : "");
     syncSection(sec("open"), openMode);
     const st = panelEl.querySelector(".fbmp-stats-text");
     const stTxt = "Pedidos a Facebook hoy: " + requestsToday() + " · desde caché: " + stats.cacheHits;
     if (st.textContent !== stTxt) st.textContent = stTxt;
   }
 
-  function placePanel() {
-    const input = [...document.querySelectorAll('input[type="search"], input[type="text"]')].find((i) =>
-      /marketplace/i.test((i.getAttribute("aria-label") || "") + " " + (i.getAttribute("placeholder") || ""))
+  // Debajo del buscador de la barra lateral; si no está a la vista (ventana angosta), arriba de la grilla.
+  function placePanel(grid) {
+    if (panelEl.isConnected && !panelEl.classList.contains("fbmp-inline") && panelEl.offsetWidth) return;
+    const input = [...document.querySelectorAll('input[type="search"], input[type="text"]')].find(
+      (i) => i.offsetWidth && /marketplace/i.test((i.getAttribute("aria-label") || "") + " " + (i.getAttribute("placeholder") || ""))
     );
     let anchor = input && (input.closest("label") || input.parentElement);
     // subir hasta un bloque de ancho completo dentro de la barra lateral
@@ -1101,12 +1193,11 @@
       anchor = anchor.parentElement;
     }
     if (anchor && anchor.parentElement) {
-      panelEl.classList.remove("fbmp-floating");
+      panelEl.classList.remove("fbmp-inline");
       anchor.parentElement.insertBefore(panelEl, anchor.nextSibling);
-    } else if (!panelEl.isConnected) {
-      // (si ya está flotando no se vuelve a insertar: cada inserción dispararía otra pasada)
-      panelEl.classList.add("fbmp-floating");
-      document.body.appendChild(panelEl);
+    } else if (grid && panelEl.parentElement !== grid.parentElement) {
+      panelEl.classList.add("fbmp-inline");
+      (chipsEl && chipsEl.parentElement === grid.parentElement ? chipsEl : grid).before(panelEl);
     }
   }
 
@@ -1116,74 +1207,145 @@
   // sigue cargando resultados solo. (Reordenar la grilla en grupos la alargaba y la carga se frenaba.)
   let provFilter = null; // clave de provincia elegida, o null = todas
   let chipsEl = null;
+  let toTop = false; // recién se eligió una provincia: volver al principio de los resultados
 
   function provName(key) {
     if (key === "?") return "Sin ubicación";
     return PROVINCES[key] || key;
   }
 
-  // Cantidad por provincia de lo que se vería sin el filtro (respeta búsqueda estricta y repetidas).
-  function provinceCounts(tokens) {
-    const counts = new Map();
-    let total = 0;
+  const provOf = (id) => (listings.get(id) && listings.get(id).state) || "?";
+
+  // Qué se muestra en esta búsqueda. Primero filtran la estricta y la provincia, y recién entre lo que
+  // queda se elige la publicación que representa a cada grupo de repetidas: si se eligiera antes, un
+  // aviso podía desaparecer del todo porque su "principal" estaba en otra provincia.
+  function buildView(tokens) {
+    const v = { state: new Map(), primary: new Map(), counts: new Map(), total: 0, hidden: 0, checking: 0, dupHidden: 0 };
     for (const id of searchIds) {
-      const L = listings.get(id);
-      if (!L || strictState(id, L, tokens) === "hide") continue;
-      const d = dupOf.get(id);
-      if (d && dupMode === "group" && d.primary !== id) continue;
-      const key = L.state || "?";
-      counts.set(key, (counts.get(key) || 0) + 1);
-      total++;
+      const s = strictState(id, listings.get(id), tokens);
+      v.state.set(id, s);
+      if (s === "hide") v.hidden++;
+      if (s === "checking") v.checking++;
     }
-    return { counts, total };
+    const add = (key) => v.counts.set(key, (v.counts.get(key) || 0) + 1);
+    const done = new Set();
+    for (const id of searchIds) {
+      const d = dupMode === "group" ? dupOf.get(id) : null;
+      if (d && done.has(d)) continue;
+      if (d) done.add(d);
+      const shown = (d ? d.members : [id]).filter((m) => v.state.get(m) === "show");
+      if (!shown.length) continue;
+      v.total++;
+      for (const key of new Set(shown.map(provOf))) add(key);
+      if (!d) continue;
+      const here = provFilter ? shown.filter((m) => provOf(m) === provFilter) : shown;
+      if (!here.length) continue;
+      v.primary.set(d, here[0]); // la más nueva de las que pasan los filtros
+      v.dupHidden += here.length - 1;
+    }
+    return v;
   }
 
-  function ensureChips(grid, tokens) {
+  function ensureChips(grid, view) {
     if (!grid) return;
-    const { counts, total } = provinceCounts(tokens);
-    const show = counts.size > 1 || provFilter;
+    const { counts, total } = view;
     if (!chipsEl) {
-      chipsEl = document.createElement("div");
-      chipsEl.className = "fbmp-chips";
+      chipsEl = h("div", "fbmp-chips");
       chipsEl.setAttribute("role", "toolbar");
       chipsEl.setAttribute("aria-label", "Filtrar por provincia");
+      const row = h("div", "fbmp-chips-row");
+      const more = h("button", "fbmp-chips-more", "Ver todas");
+      more.type = "button";
+      chipsEl.append(row, more);
       chipsEl.addEventListener("click", (e) => {
         const b = e.target.closest(".fbmp-chip");
-        if (!b) return;
-        provFilter = b.dataset.key || null;
+        if (b) {
+          provFilter = b.dataset.key || null;
+          toTop = true;
+          chipsEl.classList.remove("fbmp-open");
+        } else if (e.target.closest(".fbmp-chips-more")) chipsEl.classList.toggle("fbmp-open");
+        else return;
+        chipsEl.dataset.sig = "";
         schedule();
-        // volver al principio de los resultados para ver lo filtrado
-        const top = chipsEl.getBoundingClientRect().top + scrollY - 70;
-        if (scrollY > top) window.scrollTo({ top, behavior: "smooth" });
       });
+      chipsEl.addEventListener("pointerleave", schedule); // al salir se reordena, si hacía falta
     }
     if (chipsEl.nextElementSibling !== grid) grid.before(chipsEl);
-    chipsEl.hidden = !show;
+    const show = counts.size > 1 || !!provFilter;
+    if (chipsEl.hidden === show) chipsEl.hidden = !show;
     if (!show) return;
-    const items = [["", "Todas", total]].concat(
-      [...counts.entries()].sort((a, b) => b[1] - a[1] || provName(a[0]).localeCompare(provName(b[0]))).map(([k, n]) => [k, provName(k), n])
-    );
-    if (provFilter && !counts.has(provFilter)) items.push([provFilter, provName(provFilter), 0]);
-    const sig = items.map((i) => i.join(":")).join("|") + "#" + (provFilter || "");
+    const row = chipsEl.firstChild;
+    const items = [...counts].sort((a, b) => b[1] - a[1] || provName(a[0]).localeCompare(provName(b[0])));
+    if (provFilter && !counts.has(provFilter)) items.push([provFilter, 0]);
+    items.unshift(["", total]);
+    const sig = items.join("|") + "#" + (provFilter || "") + "#" + chipsEl.clientWidth;
     if (chipsEl.dataset.sig === sig) return;
-    chipsEl.dataset.sig = sig;
-    chipsEl.textContent = "";
-    for (const [key, name, n] of items) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "fbmp-chip";
-      b.dataset.key = key;
+    // Los botones se actualizan en el lugar y no cambian de orden con el mouse encima: si no, se
+    // corrían justo cuando ibas a tocar uno.
+    const frozen = row.childElementCount && (chipsEl.matches(":hover") || chipsEl.querySelector(":focus-visible"));
+    const sameOrder = items.length === row.childElementCount && items.every(([k], i) => row.children[i].dataset.key === k);
+    const old = new Map([...row.children].map((b) => [b.dataset.key, b]));
+    for (const [key, n] of items) {
+      let b = old.get(key);
+      if (!b) {
+        b = h("button", "fbmp-chip", (key ? provName(key) : "Todas") + " ");
+        b.type = "button";
+        b.dataset.key = key;
+        b.appendChild(h("span", "fbmp-chip-n"));
+      }
+      old.delete(key);
+      if (!b.isConnected || (!frozen && !sameOrder)) row.appendChild(b);
+      const num = b.querySelector(".fbmp-chip-n");
+      if (num.textContent !== String(n)) num.textContent = String(n);
       const on = (provFilter || "") === key;
-      if (on) b.classList.add("fbmp-on");
+      b.classList.toggle("fbmp-on", on);
       b.setAttribute("aria-pressed", String(on));
-      b.append(document.createTextNode(name + " "), h("span", "fbmp-chip-n", String(n)));
-      chipsEl.appendChild(b);
     }
+    for (const b of old.values()) b.remove();
+    if (!frozen) chipsEl.dataset.sig = sig;
+    const open = chipsEl.classList.contains("fbmp-open");
+    const more = chipsEl.lastChild;
+    more.hidden = !open && row.scrollWidth <= row.clientWidth + 2;
+    const moreTxt = open ? "Ver menos" : "Ver todas";
+    if (more.textContent !== moreTxt) more.textContent = moreTxt;
+    more.setAttribute("aria-expanded", String(open));
+    // dejar a la vista la provincia elegida (sin mover la página)
+    const on = row.querySelector(".fbmp-on");
+    if (on && !open && (on.offsetLeft < row.scrollLeft || on.offsetLeft + on.offsetWidth > row.scrollLeft + row.clientWidth))
+      row.scrollLeft = on.offsetLeft - 8;
+  }
+
+  // Mientras se revisan descripciones, las publicaciones pendientes están ocultas. Este bloque, al final
+  // de la grilla, avisa cuántas faltan y mantiene la página larga para que Facebook no siga cargando
+  // resultados más rápido de lo que se pueden revisar.
+  let tailEl = null;
+  function ensureTail(grid, checking) {
+    if (!grid || !checking) {
+      if (tailEl && tailEl.isConnected) tailEl.remove();
+      return;
+    }
+    if (!tailEl) {
+      tailEl = h("div", "fbmp-tail");
+      tailEl.appendChild(h("span", "fbmp-tail-text"));
+      tailEl.setAttribute("role", "status");
+    }
+    if (tailEl.previousElementSibling !== grid) grid.after(tailEl);
+    const txt = "Revisando " + plural(checking, "descripción", "descripciones") + "…";
+    if (tailEl.firstChild.textContent !== txt) tailEl.firstChild.textContent = txt;
+    const height = checking > 12 ? innerHeight + 1200 + "px" : "";
+    if (tailEl.style.minHeight !== height) tailEl.style.minHeight = height;
   }
 
   // ---------- ciclo principal ----------
   let lastHref = "";
   let lastSearchKey = "";
+  let lastQuery = "";
+  let routeAt = 0; // cuándo empezó la búsqueda actual
+  // Al cambiar de búsqueda, las tarjetas de la anterior siguen un rato en pantalla: no hay que contarlas
+  // como resultados de la nueva. Se ignoran hasta que aparece alguna distinta (o pasan 4 segundos).
+  let stale = null; // Map(tarjeta -> id) de la búsqueda anterior
+  let view = null; // último resultado de buildView
+  const cellIds = new WeakMap(); // celda de la grilla -> id (Facebook vacía las que salen de pantalla)
   function checkRoute() {
     if (location.href === lastHref) return;
     lastHref = location.href;
@@ -1197,7 +1359,14 @@
       const key = location.pathname + location.search;
       if (key !== lastSearchKey) {
         lastSearchKey = key;
-        provFilter = null;
+        // la provincia elegida se mantiene al cambiar un filtro, pero no al buscar otra cosa
+        const q = searchQuery();
+        if (q !== lastQuery) provFilter = null;
+        lastQuery = q;
+        routeAt = Date.now();
+        stale = new Map([...document.querySelectorAll("a.fbmp-card")].map((a) => [a, cardId(a)]));
+        if (!stale.size) stale = null;
+        setTimeout(schedule, 4100);
         searchIds = new Set();
         dupOf = new Map();
         suspicious = new Set();
@@ -1213,18 +1382,18 @@
       return;
     }
     harvestScripts();
-    const isSearch = /^\/marketplace\/.*search/.test(location.pathname);
+    const isSearch = isSearchPath();
     const tokens = searchTokens();
-    let hidden = 0;
-    let checking = 0;
-    let dupHidden = 0;
-    let grid = null;
-    const anchors = document.querySelectorAll('a[href*="/marketplace/item/"]');
+    const anchors = [...document.querySelectorAll('a[href*="/marketplace/item/"]')].filter(
+      (a) => a.querySelector("img") && cardId(a) && !a.closest(".fbmp-dialog-overlay, .fbmp-qv-overlay")
+    );
+    const isStale = (a) => !!stale && stale.get(a) === cardId(a);
+    if (stale && (Date.now() - routeAt > 4000 || anchors.some((a) => !isStale(a) && gridCell(a)))) stale = null;
     if (isSearch) {
       for (const a of anchors) {
         const id = cardId(a);
-        const L = id && listings.get(id);
-        if (!L) continue;
+        const L = listings.get(id);
+        if (!L || isStale(a)) continue;
         remember(id, L);
         if (!searchIds.has(id)) {
           searchIds.add(id);
@@ -1234,101 +1403,162 @@
       if (dupDirty) computeDups();
       if (histDirty.size) flushHistory();
     }
+    view = buildView(tokens);
+
+    let grid = null;
     for (const a of anchors) {
-      if (!a.querySelector("img")) continue;
       const id = cardId(a);
-      if (!id) continue;
       if (!a.classList.contains("fbmp-card")) a.classList.add("fbmp-card");
-      const isSeen = seen.has(id);
-      if (a.classList.contains("fbmp-seen") !== isSeen) a.classList.toggle("fbmp-seen", isSeen);
       const info = listings.get(id);
       if (info && !ensureInfo(a, info)) ensureTitle(a, info.title, info.priceText);
       setupImage(a, id);
-
-      const state = strictState(id, info, tokens);
-      if (state === "hide") hidden++;
-      if (state === "checking") checking++;
       const cell = gridCell(a);
-      if (cell) {
-        const hide = state === "hide";
-        const chk = state === "checking";
-        if (cell.classList.contains("fbmp-hidden") !== hide) cell.classList.toggle("fbmp-hidden", hide);
-        if (cell.classList.contains("fbmp-checking") !== chk) cell.classList.toggle("fbmp-checking", chk);
-        const d = isSearch ? dupOf.get(id) : null;
-        const dupHide = !!(d && dupMode === "group" && d.primary !== id);
-        const stacked = !!(d && dupMode === "group" && d.primary === id);
-        if (dupHide && !hide) dupHidden++;
-        if (cell.classList.contains("fbmp-dup-hidden") !== dupHide) cell.classList.toggle("fbmp-dup-hidden", dupHide);
-        ensureStack(cell, a, stacked);
-        ensureBadges(cell, isSearch ? dupBadges(id, info) : []);
-        const provHide = !!(isSearch && provFilter && info && (info.state || "?") !== provFilter);
-        if (cell.classList.contains("fbmp-prov-hidden") !== provHide) cell.classList.toggle("fbmp-prov-hidden", provHide);
-        if (!grid && isSearch) grid = cell.parentElement;
-      }
+      const isSeen = seen.has(id);
+      if (a.classList.contains("fbmp-seen") !== isSeen) a.classList.toggle("fbmp-seen", isSeen);
+      if (a.classList.contains("fbmp-seen-plain") !== (isSeen && !cell)) a.classList.toggle("fbmp-seen-plain", isSeen && !cell);
+      if (!cell) continue;
+      cellIds.set(cell, id);
+      if (!grid) grid = cell.parentElement;
+      const d = isSearch && dupMode === "group" ? dupOf.get(id) : null;
+      ensureStack(cell, a, !!d && view.primary.get(d) === id);
+      const badges = isSearch ? dupBadges(id, info) : [];
+      if (isSeen) badges.unshift({ cls: "fbmp-badge-seen", text: "✓ Visto" });
+      ensureBadges(cell, badges);
     }
-    if (isSearch) ensureChips(grid, tokens);
+    // Ocultar o mostrar se decide por celda, aunque Facebook la haya vaciado: si no, una publicación
+    // oculta mientras se revisaba podía no volver a aparecer nunca.
+    if (grid && !stale)
+      for (const cell of grid.children) {
+        const id = cellIds.get(cell);
+        if (!id) continue;
+        const s = isSearch ? view.state.get(id) || "show" : "show";
+        const d = isSearch && dupMode === "group" ? dupOf.get(id) : null;
+        const set = (cls, on) => cell.classList.contains(cls) !== on && cell.classList.toggle(cls, on);
+        set("fbmp-hidden", s === "hide");
+        set("fbmp-checking", s === "checking");
+        set("fbmp-dup-hidden", !!d && view.primary.has(d) && view.primary.get(d) !== id);
+        set("fbmp-prov-hidden", isSearch && !!provFilter && (!listings.has(id) || provOf(id) !== provFilter));
+      }
+    if (isSearch) ensureChips(grid, view);
     else if (chipsEl) chipsEl.hidden = true;
-    ensurePanel(isSearch, tokens, hidden, checking, dupHidden);
+    ensureTail(isSearch ? grid : null, view.checking);
+    const empty = isSearch && !anchors.length && Date.now() - routeAt > 4000;
+    ensurePanel(isGridPath(), isSearch, tokens, view, grid, empty);
+    if (toTop && grid) {
+      toTop = false;
+      const top = grid.getBoundingClientRect().top + scrollY - 56 - chipsEl.offsetHeight - 12;
+      if (scrollY > top) window.scrollTo(0, Math.max(0, top));
+    }
+    updateListingNav();
   }
 
-  // "show" | "hide" | "checking"
+  // "show" | "hide" | "checking". El resultado se recuerda mientras no cambien la búsqueda ni el modo.
+  const strictDone = new Map(); // id -> "show" | "hide"
+  let strictKey = "";
   function strictState(id, info, tokens) {
     if (!strictMode || !tokens || !info) return "show";
-    const title = norm(info.title);
-    if (tokens.every((t) => title.includes(t))) return "show";
-    if (strictMode === 1) return "hide";
+    const key = strictMode + ":" + tokens.join(" ");
+    if (key !== strictKey) {
+      strictKey = key;
+      strictDone.clear();
+    }
+    const done = strictDone.get(id);
+    if (done) return done;
+    const finish = (s) => (strictDone.set(id, s), s);
+    const title = strictWords(info.title);
+    const inTitle = new Set(title);
+    if (tokens.every((t) => hasWord(inTitle, t))) return finish("show");
+    if (strictMode === 1) return finish("hide");
     if (!descriptions.has(id)) {
       want("desc", id);
       return "checking";
     }
     const desc = descriptions.get(id);
     if (desc === null) return "show"; // no se pudo leer: ante la duda, se muestra
-    const text = title + " " + norm(desc);
-    return tokens.every((t) => text.includes(t)) ? "show" : "hide";
+    const all = new Set(title.concat(strictWords(desc)));
+    return finish(tokens.every((t) => hasWord(all, t)) ? "show" : "hide");
   }
 
   // ---------- publicaciones repetidas ----------
   // Heurísticas (las fotos no sirven: cada vez que alguien vuelve a publicar, la foto tiene id nuevo):
-  //  - mismo vendedor y títulos casi iguales (≥60% de palabras en común), o
-  //  - mismo vendedor, mismo precio y títulos parecidos (≥40%);
-  //  - vendedores distintos con el mismo título (4+ palabras) y el mismo precio: aviso sospechoso.
+  //  - mismo vendedor, y un título contiene al otro (salvo errores de tipeo), con precio parecido;
+  //  - nunca si difieren en números (año, rodado, motor) o en el lado (izquierda/derecha...): es
+  //    peor esconder un auto distinto que mostrar uno repetido;
+  //  - vendedores distintos con el mismo título largo y el mismo precio real: aviso sospechoso.
   // Además se guarda por 3 días qué publicó cada vendedor, para avisar "ya viste una igual"
   // aunque la hayas abierto en otra búsqueda u otro día.
   const STOP = new Set(
     ("vendo vende venta vendemos permuto permuta permutas o y a al de del la el lo los las un una en con por para sin " +
       "muy mas hoy ya urgente urge liquido oportunidad excelente impecable buen buenisimo estado unico dueno full " +
-      "precio charlable escucho ofertas oferta")
+      "precio charlable escucho ofertas oferta aprovecha contado efectivo modelo mod")
       .split(" ")
   );
   const tokCache = new Map();
   function titleTokens(title) {
     let t = tokCache.get(title);
     if (!t) {
-      t = new Set(
-        norm(title)
-          .replace(/[^a-z0-9 ]+/g, " ")
-          .split(" ")
-          .filter((w) => w.length >= 2 && !STOP.has(w))
-      );
+      if (tokCache.size > 5000) tokCache.clear();
+      const s = norm(title)
+        .replace(/\d{1,3}([.,]\d{3})+|\d{5,}/g, " ") // importes y kilómetros: cambian entre repeticiones
+        .replace(/(\d)[.,](\d)/g, "$1_$2"); // "1.8" es un solo número
+      const all = s.split(/[^a-z0-9_]+/).filter(Boolean);
+      const isNum = (w) => /\d/.test(w);
+      t = {
+        words: new Set(all.filter((w) => !isNum(w) && w.length >= 2 && !STOP.has(w))),
+        // "96" y "1996" son el mismo año
+        nums: new Set(all.filter(isNum).map((w) => (/^[6-9]\d$/.test(w) ? "19" + w : w))),
+      };
       tokCache.set(title, t);
     }
     return t;
   }
+  const minus = (a, b) => [...a].filter((x) => !b.has(x));
   function jaccard(a, b) {
     if (!a.size && !b.size) return 1;
     let inter = 0;
     for (const x of a) if (b.has(x)) inter++;
     return inter / (a.size + b.size - inter);
   }
+  // ¿Se diferencian en una sola letra? ("civic" / "civis")
+  function typo(a, b) {
+    if (a.length < 4 || Math.abs(a.length - b.length) > 1) return false;
+    let i = 0;
+    while (i < a.length && a[i] === b[i]) i++;
+    return a.slice(i + 1) === b.slice(i + 1) || a.slice(i) === b.slice(i + 1) || a.slice(i + 1) === b.slice(i);
+  }
+  const SIDES = [
+    [/^(izq|izquierd[oa]s?)$/, /^(der|derech[oa]s?)$/],
+    [/^(del|delanter[oa]s?)$/, /^(tras|traser[oa]s?)$/],
+  ];
+  // precio simbólico: $1, $123, $1111, $123456...
+  const symbolic = (p) => !p || p < 100 || /^(\d)\1+$/.test(String(p)) || "123456789".startsWith(String(p));
+  function similarPrice(p, q) {
+    if (p === q || symbolic(p) || symbolic(q)) return true;
+    const r = Math.max(p, q) / Math.min(p, q);
+    return r <= 1.3 || r >= 100; // ≥100: el mismo precio pasado de dólares a pesos
+  }
   // x, y: { title, price } del mismo vendedor
   function sameListing(x, y) {
-    const j = jaccard(titleTokens(x.title), titleTokens(y.title));
-    if (j >= 0.6) return true;
-    return x.price > 0 && x.price === y.price && j >= 0.4;
+    if (!similarPrice(x.price, y.price)) return false;
+    const a = titleTokens(x.title);
+    const b = titleTokens(y.title);
+    if (!a.words.size || !b.words.size) return norm(x.title) === norm(y.title);
+    if (minus(a.nums, b.nums).length && minus(b.nums, a.nums).length) return false;
+    const onlyA = minus(a.words, b.words);
+    const onlyB = minus(b.words, a.words);
+    for (const [l, r] of SIDES) {
+      const has = (list, re) => list.some((w) => re.test(w));
+      if ((has(onlyA, l) && has(onlyB, r)) || (has(onlyA, r) && has(onlyB, l))) return false;
+    }
+    // si los dos tienen palabras propias, solo vale como error de tipeo ("Civic" y "Accord" no son iguales)
+    if (onlyA.length && onlyB.length && !(onlyA.length === onlyB.length && onlyA.every((w) => onlyB.some((v) => typo(w, v))))) return false;
+    if (onlyA.length && onlyB.length) return true;
+    const j = jaccard(a.words, b.words);
+    return j >= 0.6 || (x.price > 0 && x.price === y.price && !symbolic(x.price) && j >= 0.4);
   }
 
   let searchIds = new Set(); // publicaciones de la búsqueda actual (aunque Facebook ya no las dibuje)
-  let dupOf = new Map(); // id -> { key, primary, members }
+  let dupOf = new Map(); // id -> { members } (la que se muestra se elige en buildView, después de filtrar)
   let suspicious = new Set();
   let dupDirty = false;
 
@@ -1344,24 +1574,17 @@
     const next = new Map();
     for (const ids of bySeller.values()) {
       if (ids.length < 2) continue;
-      const parent = new Map(ids.map((i) => [i, i]));
-      const find = (i) => {
-        while (parent.get(i) !== i) i = parent.get(i);
-        return i;
-      };
-      for (let a = 0; a < ids.length; a++)
-        for (let b = a + 1; b < ids.length; b++)
-          if (sameListing(listings.get(ids[a]), listings.get(ids[b]))) parent.set(find(ids[a]), find(ids[b]));
-      const groups = new Map();
+      // de la más nueva a la más vieja; entra a un grupo solo si es igual a todas las que ya están
+      ids.sort((x, y) => (listings.get(y).ct || 0) - (listings.get(x).ct || 0));
+      const groups = [];
       for (const i of ids) {
-        const r = find(i);
-        if (!groups.has(r)) groups.set(r, []);
-        groups.get(r).push(i);
+        const g = groups.find((g) => g.every((m) => sameListing(listings.get(m), listings.get(i))));
+        if (g) g.push(i);
+        else groups.push([i]);
       }
-      for (const g of groups.values()) {
+      for (const g of groups) {
         if (g.length < 2) continue;
-        g.sort((x, y) => (listings.get(y).ct || 0) - (listings.get(x).ct || 0)); // la más nueva primero
-        const c = { key: g.slice().sort().join(","), primary: g[0], members: g };
+        const c = { members: g };
         for (const i of g) next.set(i, c);
       }
     }
@@ -1369,10 +1592,10 @@
     const byText = new Map();
     for (const id of searchIds) {
       const L = listings.get(id);
-      if (!L || !L.price || !L.seller) continue;
+      if (!L || symbolic(L.price) || !L.seller) continue;
       const tk = titleTokens(L.title);
-      if (tk.size < 4) continue;
-      const k = [...tk].sort().join(" ") + "|" + L.price;
+      if (tk.words.size + tk.nums.size < 6) continue; // "Volkswagen Gol Trend 2010" puede coincidir de casualidad
+      const k = [...tk.words, ...tk.nums].sort().join(" ") + "|" + L.price;
       if (!byText.has(k)) byText.set(k, []);
       byText.get(k).push(id);
     }
@@ -1387,6 +1610,7 @@
   const HIST_TTL = 3 * DAY;
   const sellerHist = new Map(); // vendedor -> Map(id -> { title, price, ct, at })
   const histRequested = new Set();
+  const histLoaded = new Set(); // ya se leyó lo guardado: recién ahí se puede volver a guardar
   let histBuf = [];
   let histTimer = 0;
 
@@ -1401,11 +1625,11 @@
         histBuf = [];
         const data = await cacheGet(batch.map((s) => "c:s:" + s));
         for (const s of batch) {
+          histLoaded.add(s);
           const entry = data["c:s:" + s];
           if (!fresh(entry) || !Array.isArray(entry.v)) continue;
-          const h = sellerHist.get(s) || new Map();
-          for (const e of entry.v) if (!h.has(e.id)) h.set(e.id, e);
-          sellerHist.set(s, h);
+          // lo guardado primero y lo nuevo después, para que el recorte a 60 saque lo más viejo
+          sellerHist.set(s, new Map([...entry.v.map((e) => [e.id, e]), ...(sellerHist.get(s) || [])]));
         }
         schedule();
       }, 200);
@@ -1425,10 +1649,11 @@
   function flushHistory() {
     const cutoff = Date.now() - HIST_TTL;
     for (const s of histDirty) {
+      if (!histLoaded.has(s)) continue; // guardar antes de leer borraba el historial anterior
       const list = [...sellerHist.get(s).values()].filter((e) => e.at > cutoff).slice(-60);
       cacheSet("c:s:" + s, list, HIST_TTL);
+      histDirty.delete(s);
     }
-    histDirty.clear();
   }
 
   // ¿El mismo vendedor tiene otra publicación igual que ya abriste?
@@ -1515,25 +1740,56 @@
     for (const l of layers) {
       const n = Number(l.dataset.n);
       const css = {
-        // asoman por debajo de la foto (dentro de la tarjeta): no tapan la fila de arriba
-        top: Math.round(ir.top - cr.top + 5 * n) + "px",
+        // solo el borde que asoma debajo de la foto: no tapa la fila de arriba ni se transparenta
+        // cuando la foto está atenuada por "visto"
+        top: Math.round(ir.bottom - cr.top) + "px",
         left: Math.round(ir.left - cr.left + 10 * n) + "px",
         width: Math.round(ir.width - 20 * n) + "px",
-        height: Math.round(ir.height) + "px",
+        height: 5 * n + "px",
       };
       for (const k in css) if (l.style[k] !== css[k]) l.style[k] = css[k];
     }
   }
 
+  // --- comportamiento común de los diálogos ---
+  // La página de atrás no scrollea mientras haya uno abierto.
+  function lockScroll() {
+    document.documentElement.classList.toggle("fbmp-noscroll", !!dialogEl || !!(qv && qv.el.isConnected));
+  }
+  // Tab da la vuelta dentro del diálogo, sin irse a la página de atrás.
+  function trapTab(e, root) {
+    const f = [...root.querySelectorAll("a[href], button:not([disabled])")].filter((x) => x.getClientRects().length);
+    if (!f.length) return;
+    const i = f.indexOf(document.activeElement);
+    const next = i < 0 ? 0 : (i + (e.shiftKey ? -1 : 1) + f.length) % f.length;
+    e.preventDefault();
+    e.stopPropagation();
+    f[next].focus();
+  }
+  // Al cerrar, el foco vuelve a la tarjeta de donde saliste.
+  function focusCard(id) {
+    const d = dupOf.get(id);
+    const at = (d && view && view.primary.get(d)) || id;
+    const a = [...document.querySelectorAll("a.fbmp-card")].find((x) => cardId(x) === at);
+    if (a) a.focus({ preventScroll: true });
+  }
+
   // --- diálogo con todas las publicaciones de un grupo ---
   let dialogEl = null;
   function onDialogKey(e) {
-    if (e.key === "Escape") closeDupDialog();
+    if (e.key === "Tab") return trapTab(e, dialogEl);
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = dialogEl.dataset.from;
+    closeDupDialog();
+    focusCard(id);
   }
   function closeDupDialog() {
     if (!dialogEl) return;
     dialogEl.remove();
     dialogEl = null;
+    lockScroll();
     document.removeEventListener("keydown", onDialogKey, true);
   }
   function ago(ct) {
@@ -1550,6 +1806,7 @@
     closeDupDialog();
     const ov = document.createElement("div");
     ov.className = "fbmp-dialog-overlay";
+    ov.dataset.from = c.members[0];
     ov.innerHTML =
       '<div class="fbmp-dialog" role="dialog" aria-modal="true" aria-labelledby="fbmp-dlg-title">' +
       '<div class="fbmp-dialog-head"><h2 id="fbmp-dlg-title"></h2>' +
@@ -1580,8 +1837,7 @@
       p.textContent = L.priceText || "";
       const meta = document.createElement("div");
       meta.className = "fbmp-dlg-meta";
-      const place = [L.city, L.state].filter(Boolean).join(", ");
-      meta.textContent = [place, ago(L.ct)].filter(Boolean).join(" · ");
+      meta.textContent = [placeName(L.city, L.state), ago(L.ct)].filter(Boolean).join(" · ");
       const chips = document.createElement("div");
       chips.className = "fbmp-dlg-chips";
       if (i === 0) chips.insertAdjacentHTML("beforeend", '<span class="fbmp-dlg-chip">Más nueva</span>');
@@ -1597,6 +1853,7 @@
     document.addEventListener("keydown", onDialogKey, true);
     document.body.appendChild(ov);
     dialogEl = ov;
+    lockScroll();
     ov.querySelector(".fbmp-dialog-close").focus();
   }
 
@@ -1607,7 +1864,7 @@
       const others = d.members.length - 1;
       if (dupMode === "show") {
         items.push({ cls: "fbmp-badge-dup", text: "Repetida ×" + d.members.length, title: "El mismo vendedor publicó esto " + d.members.length + " veces" });
-      } else if (d.primary === id) {
+      } else if (view && view.primary.get(d) === id) {
         items.push({
           cls: "fbmp-badge-dup",
           text: "Ver las " + d.members.length,
@@ -1640,13 +1897,10 @@
     return el;
   }
 
-  // Orden de las tarjetas tal como se ven (respeta "Agrupar por provincia" y lo oculto).
+  // Orden de las tarjetas tal como se ven, sin las ocultas por algún filtro.
   function visibleOrder() {
     return [...document.querySelectorAll("a.fbmp-card")]
-      .filter((a) => {
-        const c = gridCell(a);
-        return a.offsetParent && (!c || (!c.classList.contains("fbmp-hidden") && !c.classList.contains("fbmp-dup-hidden")));
-      })
+      .filter((a) => a.offsetParent)
       .map((a) => ({ id: cardId(a), r: a.getBoundingClientRect() }))
       .sort((x, y) => x.r.top - y.r.top || x.r.left - y.r.left)
       .map((x) => x.id)
@@ -1700,8 +1954,7 @@
         });
         return;
       }
-      // enlaces a Facebook (mensaje, perfil, repetidas): cerrar el diálogo y dejar que Facebook navegue
-      if (t.closest("a[href]")) closeQuickView(true);
+      // los enlaces a Facebook (mensaje, vendedor) abren otra pestaña: la búsqueda y el diálogo quedan acá
     });
     return q;
   }
@@ -1711,21 +1964,25 @@
     if (!qv) qv = buildQuickView();
     if (!qv.el.isConnected) {
       document.body.appendChild(qv.el);
-      document.documentElement.classList.add("fbmp-noscroll");
+      lockScroll();
       if (!qvPushed) {
         history.pushState({ fbmpQuickView: true }, "", location.href);
         qvPushed = true;
       }
     }
     renderQuickView(id);
+    qv.el.querySelector(".fbmp-qv-close").focus({ preventScroll: true });
   }
 
   function closeQuickView(navigating) {
     closeLightbox();
     if (!qv || !qv.el.isConnected) return;
+    const id = qv.id;
     qv.el.remove();
     qv.id = null;
-    document.documentElement.classList.remove("fbmp-noscroll");
+    qv.token++; // lo que llegue tarde ya no se dibuja
+    lockScroll();
+    focusCard(id);
     if (qvPushed) {
       qvPushed = false;
       if (!navigating) {
@@ -1753,10 +2010,26 @@
     true
   );
 
+  // Lugar de la publicación abierta en la grilla. Una repetida oculta cuenta como la que la representa.
+  function listingPos(order) {
+    const i = order.indexOf(qv.id);
+    if (i >= 0) return i;
+    const d = dupOf.get(qv.id);
+    return d && view ? order.indexOf(view.primary.get(d)) : -1;
+  }
+  function updateListingNav() {
+    if (!qv || !qv.el.isConnected) return;
+    const order = visibleOrder();
+    const pos = listingPos(order);
+    qv.el.querySelector(".fbmp-qv-prevlisting").disabled = pos <= 0;
+    qv.el.querySelector(".fbmp-qv-nextlisting").disabled = pos < 0 || pos >= order.length - 1;
+    return pos < 0 ? null : order[pos + 1];
+  }
+
   function stepListing(dir) {
     const order = visibleOrder();
-    const i = order.indexOf(qv.id);
-    const next = order[i + dir];
+    const i = listingPos(order);
+    const next = i < 0 ? null : order[i + dir];
     if (!next) return;
     renderQuickView(next);
     const a = document.querySelector('a.fbmp-card[href*="/marketplace/item/' + next + '/"]');
@@ -1803,14 +2076,11 @@
     qv.index = 0;
     markSeen(id);
     schedule();
+    // si la última vez falló, volver a intentar en lugar de mostrar la falla guardada
+    for (const kind of ["details", "gallery"]) if (KINDS[kind].mem.get(id) === null) forget(kind, id);
     const L = listings.get(id) || {};
     const D = details.get(id) || null;
-
-    // navegación entre publicaciones
-    const order = visibleOrder();
-    const pos = order.indexOf(id);
-    qv.el.querySelector(".fbmp-qv-prevlisting").disabled = pos <= 0;
-    qv.el.querySelector(".fbmp-qv-nextlisting").disabled = pos < 0 || pos >= order.length - 1;
+    const nxt = updateListingNav();
 
     // fotos: primero lo que ya hay, después la galería completa
     setPhotos([galleries.get(id) ? null : fullPhoto.get(id) || L.photoUri].concat(galleries.get(id) || []));
@@ -1824,12 +2094,10 @@
         if (qv.token === token) fillBody(id, L, d, true);
       });
     // adelantar la siguiente para que abra al instante
-    const nxt = order[pos + 1];
     if (nxt) {
       want("details", nxt);
       want("gallery", nxt);
     }
-    qv.el.querySelector(".fbmp-qv-close").focus({ preventScroll: true });
   }
 
   function fillBody(id, L, D, loaded) {
@@ -1841,14 +2109,18 @@
     body.appendChild(title);
 
     const priceRow = h("div", "fbmp-qv-price");
-    priceRow.appendChild(h("span", null, (D && D.price) || L.priceText || ""));
-    if (D && D.strike) priceRow.appendChild(h("s", "fbmp-qv-strike", D.strike));
+    // el precio más reciente: el detalle puede venir de la caché y la grilla haber llegado recién
+    const fromGrid = !!L.priceText && (!D || !D.price || (L.at || 0) > (fetchedAt.get("details:" + id) || 0));
+    priceRow.appendChild(h("span", null, fromGrid ? (isFree(L) ? "Gratis" : L.priceText) : (D && D.price) || ""));
+    const strike = L.price != null ? (discount(L) ? L.strikeText : "") : (D && D.strike) || "";
+    if (strike) priceRow.appendChild(h("s", "fbmp-qv-strike", strike));
     body.appendChild(priceRow);
 
     if (D && (D.sold || D.pending || !D.live))
       body.appendChild(h("div", "fbmp-qv-status", D.sold ? "Vendido" : D.pending ? "Pendiente" : "Ya no está disponible"));
 
-    const place = (D && D.location) || [L.city, L.state].filter(Boolean).join(", ");
+    const [, city, state] = ((D && D.location) || "").match(/^(.*), ([A-Z]{2})$/) || [];
+    const place = L.city || L.state ? placeName(L.city, L.state) : city ? placeName(city, state) : (D && D.location) || "";
     const when = ago((D && D.ct) || L.ct);
     const meta = h("div", "fbmp-qv-meta", [place && "📍 " + place, when && "Publicado " + when].filter(Boolean).join("  ·  "));
     body.appendChild(meta);
@@ -1856,14 +2128,12 @@
     const actions = h("div", "fbmp-qv-actions");
     const msg = h("a", "fbmp-qv-btn fbmp-qv-primary", "Enviar mensaje");
     msg.href = itemUrl(id);
-    msg.title = "Abre la publicación en Facebook para escribirle al vendedor";
-    const tab = h("a", "fbmp-qv-btn", "Abrir en pestaña nueva");
-    tab.href = itemUrl(id);
-    tab.target = "_blank";
-    tab.rel = "noopener";
+    msg.title = "Abre la publicación de Facebook en otra pestaña, para escribirle al vendedor";
+    msg.target = "_blank";
+    msg.rel = "noopener";
     const copy = h("button", "fbmp-qv-btn fbmp-qv-copy", "Copiar enlace");
     copy.type = "button";
-    actions.append(msg, tab, copy);
+    actions.append(msg, copy);
     body.appendChild(actions);
 
     // cuándo se consultaron estos datos, y cómo volver a pedirlos
@@ -1871,11 +2141,16 @@
     const ages = ["details", "gallery"].map((k) => fetchedAt.get(k + ":" + id)).filter(Boolean);
     const clock = h("span", "fbmp-qv-fresh-text");
     clock.innerHTML = CLOCK_SVG;
-    clock.appendChild(document.createTextNode(D ? (ages.length ? "Datos consultados " + agoShort(Math.min(...ages)) : "Datos guardados") : "Consultando a Facebook…"));
+    const failed = !D && loaded;
+    clock.appendChild(
+      document.createTextNode(
+        D ? (ages.length ? "Datos consultados " + agoShort(Math.min(...ages)) : "Datos guardados") : failed ? "Facebook no respondió" : "Consultando a Facebook…"
+      )
+    );
     clock.title = "Las descripciones se guardan 7 días, los detalles 1 día y las fotos hasta que vence su enlace";
     fr.appendChild(clock);
-    if (D) {
-      const rb = h("button", "fbmp-qv-refresh", "Actualizar");
+    if (D || failed) {
+      const rb = h("button", "fbmp-qv-refresh", failed ? "Reintentar" : "Actualizar");
       rb.type = "button";
       rb.title = "Volver a pedirle esta publicación a Facebook, sin usar lo guardado";
       fr.appendChild(rb);
@@ -1885,8 +2160,15 @@
     const desc = h("section", "fbmp-qv-section");
     desc.appendChild(h("h3", null, "Descripción"));
     if (D) desc.appendChild(h("div", "fbmp-qv-desc", D.description || "El vendedor no escribió una descripción."));
-    else if (loaded) desc.appendChild(h("div", "fbmp-qv-desc fbmp-qv-muted", "No se pudo cargar la descripción."));
-    else desc.appendChild(h("div", "fbmp-qv-skeleton"));
+    else if (failed) {
+      const p = h("div", "fbmp-qv-desc fbmp-qv-muted", "No se pudo cargar. Probá de nuevo o ");
+      const open = h("a", "fbmp-qv-seller", "abrila en Facebook");
+      open.href = itemUrl(id);
+      open.target = "_blank";
+      open.rel = "noopener";
+      p.append(open, ".");
+      desc.appendChild(p);
+    } else desc.appendChild(h("div", "fbmp-qv-skeleton"));
     body.appendChild(desc);
 
     if (D && D.attributes.length) {
@@ -1903,6 +2185,8 @@
       sec.appendChild(h("h3", null, "Vendedor"));
       const a = h("a", "fbmp-qv-seller", D.seller.name || "Ver perfil");
       a.href = "/marketplace/profile/" + D.seller.id + "/";
+      a.target = "_blank";
+      a.rel = "noopener";
       sec.appendChild(a);
       body.appendChild(sec);
     }
@@ -1981,9 +2265,12 @@
     }
     document.body.appendChild(lb.el);
     lbShow(i);
+    lb.el.querySelector(".fbmp-lb-close").focus({ preventScroll: true });
   }
   function closeLightbox() {
-    if (lb && lb.el.isConnected) lb.el.remove();
+    if (!lb || !lb.el.isConnected) return;
+    lb.el.remove();
+    if (qv.el.isConnected) qv.el.querySelector(".fbmp-qv-close").focus({ preventScroll: true });
   }
   function lbShow(i) {
     if (!lb || !lb.el.isConnected) return;
@@ -2015,7 +2302,9 @@
     "keydown",
     (e) => {
       if (!qv || !qv.el.isConnected) return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return; // Alt+← es "Atrás", Ctrl+C copiar, etc.
       const lbOpen = lb && lb.el.isConnected;
+      if (e.key === "Tab") return trapTab(e, lbOpen ? lb.el : qv.el);
       let used = true;
       if (e.key === "Escape") lbOpen ? closeLightbox() : closeQuickView();
       else if (e.key === "ArrowLeft") showPhoto(qv.index - 1);
@@ -2036,7 +2325,7 @@
     "click",
     (e) => {
       if (openMode !== "quick" || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-      const a = e.target && e.target.closest && e.target.closest("a.fbmp-card");
+      const a = e.target && e.target.closest && e.target.closest("a.fbmp-card, a.fbmp-dlg-item");
       if (!a || e.target.closest(".fbmp-badge")) return;
       const id = cardId(a);
       if (!id) return;
@@ -2062,6 +2351,17 @@
 
   function start() {
     new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+    // enterarse del cambio de página en el momento, con las tarjetas anteriores todavía a la vista
+    for (const name of ["pushState", "replaceState"]) {
+      const orig = history[name];
+      history[name] = function () {
+        const r = orig.apply(this, arguments);
+        try {
+          checkRoute();
+        } catch {}
+        return r;
+      };
+    }
     setInterval(checkRoute, 400);
     checkRoute();
     schedule();
