@@ -167,6 +167,34 @@
   // ---------- datos de publicaciones ----------
   const listings = new Map(); // id -> { title, photoId }
 
+  // La portada, al hacer scroll, trae las publicaciones con otra forma: { entity_id, data: { title, price }, ... }
+  // y los importes multiplicados por 100. Solo se convierten pesos (lo verificado): el multiplicador
+  // depende de la moneda. Para el resto, el precio se toma del texto de la tarjeta.
+  function harvestFeedItem(o) {
+    const id = String(o.entity_id);
+    const prev = listings.get(id) || {};
+    const geo = o.entity && o.entity.location && o.entity.location.reverse_geocode;
+    const ars = !!(o.data.price && o.data.price.currency === "ARS");
+    const money = (m) => (ars && m && m.amount_with_offset != null ? Number(m.amount_with_offset) / 100 : null);
+    const text = (n) => (n == null ? "" : "$" + n.toLocaleString("en-US"));
+    const price = money(o.data.price);
+    const strike = money(o.strikethrough_price);
+    listings.set(id, {
+      ...prev,
+      title: o.data.title,
+      photoId: (o.photo && o.photo.id) || prev.photoId,
+      photoUri: (o.photo && o.photo.default_image && o.photo.default_image.uri) || prev.photoUri,
+      state: (geo && geo.state) || prev.state,
+      city: (geo && geo.city) || prev.city,
+      price: price ?? prev.price ?? null,
+      priceText: text(price) || prev.priceText,
+      strike: strike || 0,
+      strikeText: text(strike),
+      ct: (o.listing && o.listing.creation_time) || prev.ct,
+    });
+  }
+  const hasListings = (t) => t.indexOf("marketplace_listing_title") !== -1 || t.indexOf('"entity_id"') !== -1;
+
   function harvest(root) {
     const stack = [root];
     while (stack.length) {
@@ -188,8 +216,13 @@
             (o.primary_listing_photo && o.primary_listing_photo.image && o.primary_listing_photo.image.uri) ||
             prev.photoUri,
           seller: (o.marketplace_listing_seller && o.marketplace_listing_seller.id) || prev.seller,
-          price: Number(o.listing_price && o.listing_price.amount) || prev.price || 0,
-          priceText: (o.listing_price && o.listing_price.formatted_amount) || prev.priceText,
+          // null = precio desconocido (no confundir con 0, que es "Gratis")
+          price: o.listing_price && o.listing_price.amount != null ? Number(o.listing_price.amount) : prev.price ?? null,
+          // la búsqueda lo trae en listing_price.formatted_amount; la portada, en formatted_price.text
+          priceText:
+            (o.listing_price && o.listing_price.formatted_amount) ||
+            (o.formatted_price && o.formatted_price.text) ||
+            prev.priceText,
           strike: Number(o.strikethrough_price && o.strikethrough_price.amount) || 0,
           strikeText: (o.strikethrough_price && o.strikethrough_price.formatted_amount) || "",
           subs: Array.isArray(o.custom_sub_titles_with_rendering_flags)
@@ -197,6 +230,8 @@
             : prev.subs || [],
           ct: o.creation_time || prev.ct,
         });
+      } else if (o.entity_id && o.data && typeof o.data.title === "string") {
+        harvestFeedItem(o);
       }
       for (const k in o) {
         const v = o[k];
@@ -206,7 +241,7 @@
   }
 
   function harvestText(txt) {
-    if (!txt || txt.indexOf("marketplace_listing_title") === -1) return;
+    if (!txt || !hasListings(txt)) return;
     txt = txt.replace(/^for \(;;\);/, "");
     for (const line of txt.split("\n")) {
       if (!line.trim()) continue;
@@ -225,7 +260,7 @@
       const t = s.textContent;
       const rm = t.match(/"filter_radius_km":(\d+)/);
       if (rm) ssrRadius = Number(rm[1]);
-      if (t.indexOf("marketplace_listing_title") === -1) continue;
+      if (!hasListings(t)) continue;
       try {
         harvest(JSON.parse(t));
       } catch {}
@@ -766,6 +801,21 @@
   const PIN_SVG =
     '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M8 0a5.5 5.5 0 0 0-5.5 5.5C2.5 9.6 8 16 8 16s5.5-6.4 5.5-10.5A5.5 5.5 0 0 0 8 0Zm0 7.8a2.3 2.3 0 1 1 0-4.6 2.3 2.3 0 0 1 0 4.6Z"/></svg>';
 
+  // Precio vigente según la tarjeta de Facebook. El precio anterior (tachado) va anidado dentro del
+  // vigente, así que se recorren los textos y se saltea lo tachado.
+  function nativePrice(block) {
+    const tw = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    while (tw.nextNode()) {
+      const t = clean(tw.currentNode.textContent);
+      if (!PRICE_RE.test(t)) continue;
+      let struck = false;
+      for (let e = tw.currentNode.parentElement; e && e !== block.parentElement; e = e.parentElement)
+        if (getComputedStyle(e).textDecorationLine.includes("line-through")) struck = true;
+      if (!struck) return t;
+    }
+    return "";
+  }
+
   function ensureInfo(a, L) {
     if (!L.title && !L.priceText) return false;
     let block = nativeBlock.get(a);
@@ -773,6 +823,17 @@
       block = findNativeBlock(a, L.priceText);
       if (!block) return false;
       nativeBlock.set(a, block);
+    }
+    const free = L.price === 0 || /^(gratis|free)$/i.test(L.priceText || "");
+    // respaldo: si los datos no traen el precio, usar el que muestra Facebook en la tarjeta
+    let priceText = L.priceText;
+    if (!priceText && !free) priceText = nativePrice(block);
+    if (!priceText && !free) {
+      // sin precio no se reemplaza nada: queda el texto de Facebook
+      block.classList.remove("fbmp-native-text");
+      const old = block.parentElement.querySelector(":scope > .fbmp-info");
+      if (old) old.remove();
+      return false;
     }
     if (!block.classList.contains("fbmp-native-text")) block.classList.add("fbmp-native-text");
     let box = block.parentElement.querySelector(":scope > .fbmp-info");
@@ -782,27 +843,28 @@
     }
     if (box.previousElementSibling !== block) block.after(box);
 
-    const free = L.price === 0 || /^(gratis|free)$/i.test(L.priceText || "");
     // la rebaja solo si tiene sentido (a veces el "precio anterior" está en otra moneda)
-    const off = L.strike > L.price && L.price > 0 && L.strike <= L.price * 3 ? Math.round((1 - L.price / L.strike) * 100) : 0;
+    const off = L.strikeText && L.strike > L.price && L.price > 0 && L.strike <= L.price * 3 ? Math.round((1 - L.price / L.strike) * 100) : 0;
     const province = PROVINCES[L.state] || L.state || "";
     // "Córdoba, Córdoba" -> "Córdoba"
     const place = (L.city && norm(L.city) === norm(province) ? [L.city] : [L.city, province]).filter(Boolean).join(", ");
     const when = ago(L.ct);
-    const sig = [L.priceText, off, L.strikeText, L.title, place, when, (L.subs || []).join("|")].join("¦");
+    // en propiedades Facebook repite la ubicación como subtítulo: ya está en la última línea
+    const subs = (L.subs || []).filter((x) => norm(x) !== norm([L.city, L.state].filter(Boolean).join(", ")));
+    const sig = [priceText, free, off, L.strikeText, L.title, place, when, subs.join("|")].join("¦");
     if (box.dataset.sig === sig) return true;
     box.dataset.sig = sig;
     box.textContent = "";
 
     const price = h("div", "fbmp-info-price");
-    price.appendChild(h("span", free ? "fbmp-info-free" : null, free ? "Gratis" : L.priceText || ""));
+    price.appendChild(h("span", free ? "fbmp-info-free" : null, free ? "Gratis" : priceText));
     if (off >= 1) {
       price.appendChild(h("s", "fbmp-info-strike", L.strikeText));
       price.appendChild(h("span", "fbmp-info-off", "−" + off + "%"));
     }
     box.appendChild(price);
     if (L.title) box.appendChild(h("div", "fbmp-info-title", clean(L.title)));
-    if (L.subs && L.subs.length) box.appendChild(h("div", "fbmp-info-subs", L.subs.join(" · ")));
+    if (subs.length) box.appendChild(h("div", "fbmp-info-subs", subs.join(" · ")));
     if (place || when) {
       const meta = h("div", "fbmp-info-meta");
       if (place) {
