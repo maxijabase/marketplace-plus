@@ -127,8 +127,10 @@
 
   function applyStored() {
     // lo marcado como visto antes de que llegaran los datos guardados no se pierde
-    const merged = [...new Set([...store.get(LS_SEEN, []), ...seenList])].slice(-SEEN_MAX);
-    const changed = merged.length !== seenList.length;
+    // (ni lo que marcaron otras pestañas: bridge.js avisa cuando cambia la lista guardada)
+    const stored = store.get(LS_SEEN, []);
+    const merged = [...new Set([...stored, ...seenList])].slice(-SEEN_MAX);
+    const changed = merged.length !== stored.length; // solo se guarda si falta algo en lo guardado
     seenList.length = 0;
     seenList.push(...merged);
     seen.clear();
@@ -193,7 +195,7 @@
       ct: (o.listing && o.listing.creation_time) || prev.ct,
     });
   }
-  const hasListings = (t) => t.indexOf("marketplace_listing_title") !== -1 || t.indexOf('"entity_id"') !== -1;
+  const hasListings = (t) => t.indexOf("marketplace_listing_title") !== -1 || t.indexOf('"product_item_id"') !== -1;
 
   function harvest(root) {
     const stack = [root];
